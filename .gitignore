@@ -1,0 +1,25 @@
+# Python caches and local environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Local configuration and credentials
+.env
+.env.*
+!.env.example
+.idea/
+.vscode/
+
+# Generated files and historical backups
+/matlab_sim/output/
+/_archive/
+*.log
+
+# This remote currently contains only the Python initialization suite.
+# Keep the calibration at its existing path because initialization reads it here.
+/wheel_claw.py
+/matlab_sim/*
+!/matlab_sim/data/
+/matlab_sim/data/*
+!/matlab_sim/data/wheel_claw_calibration.json

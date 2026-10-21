@@ -1,0 +1,151 @@
+{
+  "schema_version": 1,
+  "ticks_per_turn": 4096,
+  "nominal_max_open_deg": 120.322265625,
+  "source_closed": "matlab_sim/output/wheel_claw_closed_reference.json",
+  "source_open": "matlab_sim/output/wheel_claw_max_open_reference.json",
+  "notes": "All claws: user-defined relative opening range 0 to 120 degrees. L4 opening signs +1/+1 confirmed; L1/L2/L3 directions remain unverified. Continuous turn branches remain unverified; no hardware execution enabled.",
+  "legs": {
+    "L1": {
+      "left_id": 4,
+      "right_id": 5,
+      "opening_signs": [
+        1,
+        1
+      ],
+      "directions_confirmed": false,
+      "branch_confirmed": false,
+      "max_open_deg": 120.0,
+      "servos": {
+        "4": {
+          "closed_ticks": 1509,
+          "model": 1000,
+          "mode": 3,
+          "drive": 0,
+          "offset": -26
+        },
+        "5": {
+          "closed_ticks": 992,
+          "model": 1000,
+          "mode": 3,
+          "drive": 0,
+          "offset": 200
+        }
+      },
+      "min_open_deg": 0.0,
+      "opening_range_evidence": {
+        "date": "2026-10-21",
+        "source": "user-defined operating range for all four claws",
+        "minimum": "closed",
+        "note": "0 to 120 degrees total relative opening; does not confirm encoder directions or turn branch"
+      }
+    },
+    "L2": {
+      "left_id": 10,
+      "right_id": 11,
+      "opening_signs": [
+        1,
+        1
+      ],
+      "directions_confirmed": false,
+      "branch_confirmed": false,
+      "max_open_deg": 120.0,
+      "servos": {
+        "10": {
+          "closed_ticks": 1374,
+          "model": 1000,
+          "mode": 3,
+          "drive": 0,
+          "offset": -410
+        },
+        "11": {
+          "closed_ticks": 3385,
+          "model": 1000,
+          "mode": 3,
+          "drive": 0,
+          "offset": 0
+        }
+      },
+      "min_open_deg": 0.0,
+      "opening_range_evidence": {
+        "date": "2026-10-21",
+        "source": "user-defined operating range for all four claws",
+        "minimum": "closed",
+        "note": "0 to 120 degrees total relative opening; does not confirm encoder directions or turn branch"
+      }
+    },
+    "L3": {
+      "left_id": 22,
+      "right_id": 23,
+      "opening_signs": [
+        1,
+        1
+      ],
+      "directions_confirmed": false,
+      "branch_confirmed": false,
+      "max_open_deg": 120.0,
+      "servos": {
+        "22": {
+          "closed_ticks": 3156,
+          "model": 1000,
+          "mode": 3,
+          "drive": 0,
+          "offset": -100
+        },
+        "23": {
+          "closed_ticks": 719,
+          "model": 1000,
+          "mode": 3,
+          "drive": 0,
+          "offset": -199
+        }
+      },
+      "min_open_deg": 0.0,
+      "opening_range_evidence": {
+        "date": "2026-10-21",
+        "source": "user-defined operating range for all four claws",
+        "minimum": "closed",
+        "note": "0 to 120 degrees total relative opening; does not confirm encoder directions or turn branch"
+      }
+    },
+    "L4": {
+      "left_id": 16,
+      "right_id": 17,
+      "opening_signs": [
+        1,
+        1
+      ],
+      "directions_confirmed": true,
+      "branch_confirmed": false,
+      "max_open_deg": 120.0,
+      "servos": {
+        "16": {
+          "closed_ticks": 302,
+          "model": 1000,
+          "mode": 3,
+          "drive": 0,
+          "offset": -39
+        },
+        "17": {
+          "closed_ticks": 18,
+          "model": 1000,
+          "mode": 3,
+          "drive": 0,
+          "offset": -23
+        }
+      },
+      "direction_evidence": {
+        "date": "2026-10-21",
+        "source": "user physical test",
+        "observation": "ID16 and ID17: encoder angle increases when opening, decreases when closing; branch and opening limit not confirmed"
+      },
+      "min_open_deg": 0.0,
+      "opening_range_evidence": {
+        "date": "2026-10-21",
+        "source": "user-defined operating range for all four claws",
+        "minimum": "closed",
+        "note": "0 to 120 degrees total relative opening; does not confirm encoder directions or turn branch"
+      }
+    }
+  }
+}
