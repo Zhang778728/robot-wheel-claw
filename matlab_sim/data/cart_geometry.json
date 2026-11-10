@@ -1,0 +1,23 @@
+{
+  "length_mm": 380,
+  "width_mm": 300,
+  "basket_height_mm": 180,
+  "height_without_wheels_mm": 240,
+  "total_height_mm": 295,
+  "handle_axis_height_mm": 295,
+  "handle_diameter_mm": 5,
+  "handle_diameter_source": "Approximate photo reading, about 5 mm; decimal precision not confirmed. Editable.",
+  "near_handle_x_mm": 620,
+  "center_y_mm": 0,
+  "grip_half_spacing_mm": 90,
+  "open_distance_mm": 100,
+  "claw_half_open_deg": 30,
+  "capture_axis_distance_mm": 50,
+  "tcp_speed_mm_s": 20,
+  "claw_half_speed_deg_s": 2,
+  "push_distance_mm": 200,
+  "path_step_mm": 3,
+  "tcp_is_claw_center": true,
+  "task_note": "2026-10-27 user: handle axis is 295 mm above ground. Lift outside the bar end, orient TCP +X toward the bar below, move above the bar, open at 100 mm, then descend to capture using the TCP +X semicircle. TCP stays above the handle. L2 first, manual support confirmation, then L1; each half opens 30 degrees. Capture height 50 mm and push distance 200 mm are editable defaults. No contact force or stability model.",
+  "placement_note": "X is body origin to near handle centreline; 620 mm follows the user's current experiment input; grip Y offsets +/-90 mm remain editable layout defaults. Recheck actual placement. Length runs along +X; handles run along Y at the two ends. Wheel shape and handle bends are schematic."
+}

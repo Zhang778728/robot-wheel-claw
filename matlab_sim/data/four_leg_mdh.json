@@ -1,0 +1,202 @@
+{
+  "model_id": "four_leg_craig_mdh_mechanical_v5_tcp_yz_2026_10_25",
+  "source": "v5 restored on 2026-10-26: original Craig MDH and TCP Y/Z swap. J3 theta=q3-90 deg; encoder q3=(e3-180 deg), encoder signs updated on 2026-10-27: all four J2 (ID1/ID7/ID19/ID13) -1, others retain +1. Experimental J3 offsets and inter-frame rotation withdrawn. L3 rolling polarity correction retained.",
+  "convention": "Craig modified DH",
+  "length_unit": "mm",
+  "input_angles": "mechanical relative q; theta = joint_sign * q + theta_offset",
+  "mdh_joint_sign": [
+    1,
+    1,
+    1,
+    1
+  ],
+  "mdh_theta_offset_deg": [
+    0,
+    90,
+    -90,
+    180
+  ],
+  "mdh_a_mm": [
+    0,
+    97,
+    97,
+    0
+  ],
+  "mdh_alpha_deg": [
+    0,
+    90,
+    0,
+    -90
+  ],
+  "mdh_d_mm": [
+    0,
+    0,
+    10,
+    78
+  ],
+  "tool_translation_mm": [
+    0,
+    0,
+    217
+  ],
+  "leg_order": [
+    "L1 RF",
+    "L2 LF",
+    "L3 RH",
+    "L4 LH"
+  ],
+  "hip_positions_mm": [
+    [
+      189,
+      -134,
+      0
+    ],
+    [
+      189,
+      134,
+      0
+    ],
+    [
+      -189,
+      -134,
+      0
+    ],
+    [
+      -189,
+      134,
+      0
+    ]
+  ],
+  "mount_yaw_deg": [
+    -34,
+    34,
+    214,
+    146
+  ],
+  "encoder_zero_deg": [
+    [
+      180,
+      90,
+      180,
+      180
+    ],
+    [
+      180,
+      90,
+      180,
+      180
+    ],
+    [
+      180,
+      90,
+      180,
+      180
+    ],
+    [
+      180,
+      110,
+      180,
+      180
+    ]
+  ],
+  "encoder_zero_ticks": [
+    [
+      2048,
+      1024,
+      2048,
+      2048
+    ],
+    [
+      2048,
+      1024,
+      2048,
+      2048
+    ],
+    [
+      2048,
+      1024,
+      2048,
+      2048
+    ],
+    [
+      2048,
+      1252,
+      2048,
+      2048
+    ]
+  ],
+  "encoder_joint_sign": [
+    [
+      1,
+      -1,
+      1,
+      1
+    ],
+    [
+      1,
+      -1,
+      1,
+      1
+    ],
+    [
+      1,
+      -1,
+      1,
+      1
+    ],
+    [
+      1,
+      -1,
+      1,
+      1
+    ]
+  ],
+  "encoder_joint_sign_note": "2026-10-27 user physical checks near mechanical zero: downstream motion toward L1 rear-left, L2 rear-right, L3 front-left and L4 front-right is model +q. J2 encoders ID1/7/19/13 decrease; J3 encoders ID2/8/20/14 increase. All four encoder sign rows are [1,-1,1,1]. J1/J4 retain existing +1 signs, not newly verified in this check. Encoder zeros, MDH signs, Drive Mode and Homing Offset are unchanged by this direction correction.",
+  "ticks_per_turn": 4096,
+  "planar_motion": {
+    "ground_z_mm": -392,
+    "wheel_radius_mm": 60,
+    "wheel_speed_deg_s": 7,
+    "wheel_accel_deg_s2": 2,
+    "steer_speed_deg_s": 10,
+    "steer_accel_deg_s2": 2,
+    "left_forward_sign": [
+      1,
+      1,
+      -1,
+      1
+    ],
+    "body_yaw_deg": 0,
+    "confirmation": "2026-10-26: user reports L3 rolls opposite to commanded +X, +Y, -X and -Y while the other three legs roll correctly. Reverse only L3 rolling polarity: left_forward_sign=[1,1,-1,1]. Shared by handwriting and cart rear rolling. J4 steering, TCP/MDH, initialization and claw opening mappings unchanged. Pending hardware verification after this edit.",
+    "rolling_heading_offset_deg": 0.0,
+    "rolling_heading_evidence": "The explicit 90-degree rolling offset remains removed. The later J4 planar X/Y exchange was reverted at the user's request on 2026-10-25. Targets, curve increments, feedback display and cart rear-wheel alignment now use the unswapped mapping. This does not establish the physical rolling direction or change the 3D DH frame.",
+    "steering_heading_sign": -1,
+    "steering_heading_evidence": "User explicitly confirmed q4 positive clockwise on 2026-10-25. Keep sign=-1, applied to q4 alone; do not negate the fixed mount yaw. Targets, curve increments, feedback and cart rear steering use the same inverse/forward pair. Wheel rolling polarity and zero rolling-axis offset are separate from this angular sign correction.",
+    "j4_swap_xy": false,
+    "rolling_forward_axis_tcp": [
+      1,
+      0,
+      0
+    ],
+    "path_speed_scale": 4.0
+  },
+  "encoder_zero_note": "User confirmation 2026-10-22 overrides PDF encoder appendix: initialize_robot.py completed posture is mechanical q=0 for every leg. Per-leg nominal degrees and quantized target ticks are recorded separately. Use target ticks for exact encoder conversion; preserve continuous turns. 2026-10-27: after L2/L3 reassembly, user specifies ID7 mechanical zero at 90 deg (1024 ticks) in Wizard-calibrated coordinates; pictured upright pose is 180 deg after Homing Offset -156 ticks. User also confirms L1 J2 is ID1 (not ID3), with mechanical zero at 90 deg (1024 ticks).",
+  "tool_rotation_matrix": [
+    [
+      -1,
+      0,
+      0
+    ],
+    [
+      0,
+      0,
+      1
+    ],
+    [
+      0,
+      1,
+      0
+    ]
+  ],
+  "tcp_frame_note": "R_4_TCP columns are TCP axes in J4. At mechanical zero TCP axes are [+u,-w,+v]. Rolling forward is TCP +X; wheel normal is TCP +Z; J4 steering axis is TCP +Y."
+}

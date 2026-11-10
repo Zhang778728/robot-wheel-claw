@@ -1,0 +1,213 @@
+"""独立推车实机界面。运行仅打开窗口，点击初始化才连接设备。"""
+import argparse
+from initialize_robot import DEFAULT_PORT
+import queue
+import time
+import tkinter as tk
+from tkinter import ttk, messagebox
+
+from cart_motion import (CartController, cart_defaults, validate_config, JOINT_NAMES,
+                         CART_POSITION_TOLERANCE_DEG, CART_POSITION_TOLERANCE_TICKS,
+                         CART_SPEED_SCALE, CART_TCP_TOLERANCE_MM, OPEN_PHASE_TOLERANCE_DEG)
+
+class CartApp:
+    def __init__(self, root, port, baud):
+        self.root, self.port, self.baud = root, port, baud
+        self.controller = None
+        self.closing = False
+        self.error = ''
+        self.config = cart_defaults()
+        root.title('轮爪机器人 · 分阶段推车【实机】')
+        root.geometry('1160x960')
+        frame = ttk.Frame(root, padding=16)
+        frame.pack(fill='both', expand=True)
+        ttk.Label(frame, text='左前腿 L2 → 人工确认 → 右前腿 L1 → 后轮对齐 → 人工确认 → 推车',
+                  font=('', 13)).pack(anchor='w', pady=(0, 12))
+        ttk.Label(frame, text='初始化时可靠支撑；到位后放稳，再开始抬腿。当前TCP作为轮爪中心。').pack(anchor='w')
+        ttk.Label(frame, text='TCP新轴：零位+X为前进方向、+Y向下、+Z沿轮轴；后轮沿TCP +X对齐推行方向。').pack(anchor='w')
+        ttk.Label(frame, text='运行模式：J1～J3为Position（3）；J4和轮爪为Extended Position（4）。初始化时设置并回读。').pack(anchor='w')
+        ttk.Label(frame, text=f'推车关节允许误差：{CART_POSITION_TOLERANCE_DEG:g}°（≤{CART_POSITION_TOLERANCE_TICKS} tick）；模型TCP到位容差≤{CART_TCP_TOLERANCE_MM:g} mm。').pack(anchor='w')
+        ttk.Label(frame, text=f'开爪及张开保持时，两侧合计相位允许误差≤{OPEN_PHASE_TOLERANCE_DEG:g}°。').pack(anchor='w')
+        ttk.Label(frame, text=f'推车运动{CART_SPEED_SCALE:g}倍速：各阶段计划时间为原来的1/{CART_SPEED_SCALE:g}；初始化速度不变，人工确认及跟随等待另计。').pack(anchor='w')
+        ttk.Label(frame, text='X为机身原点到近侧把手轴线的距离。默认620 mm沿用本次实验输入，请按实际摆位核对。').pack(anchor='w')
+        fields = ttk.Frame(frame)
+        fields.pack(fill='x', pady=12)
+        self.values, self.entries = {}, []
+        labels = [('near_handle_x_mm', '把手 X / mm'), ('center_y_mm', '小车中心 Y / mm'),
+                  ('handle_diameter_mm', '圆管直径 / mm'), ('grip_half_spacing_mm', '抓点半间距 / mm'),
+                  ('capture_axis_distance_mm', '下抓后轮心高于把手 / mm'), ('push_distance_mm', '推行距离 / mm'),
+                  ('handle_axis_height_mm', '把手轴线离地高度 / mm')]
+        for n, (key, label) in enumerate(labels):
+            row, col = divmod(n, 2)
+            ttk.Label(fields, text=label).grid(row=row, column=col*2, sticky='w', padx=6, pady=5)
+            var = tk.StringVar(value=str(self.config[key]))
+            self.values[key] = var
+            entry = ttk.Entry(fields, textvariable=var, width=13)
+            entry.grid(row=row, column=col*2+1, padx=6)
+            self.entries.append(entry)
+        ttk.Label(frame, text='侧外抬高并转向 → 把手正上方100 mm张开 → 用TCP +X半圆向下抓入；轮心保持高于把手。几何接入不等于已夹紧或能够承重。',
+                  wraplength=850).pack(anchor='w')
+        ttk.Label(frame, text='人工确认前请检查前爪接触、机身支撑和运动空间；程序没有接触力或稳定性反馈。',
+                  wraplength=850).pack(anchor='w', pady=(2, 10))
+        buttons = ttk.Frame(frame)
+        buttons.pack(fill='x')
+        self.init_button = ttk.Button(buttons, text='1 初始化并预检', command=self.initialize)
+        self.init_button.pack(side='left', padx=3)
+        self.continue_button = ttk.Button(buttons, text='2 确认稳定 / 继续下一阶段', command=self.advance, state='disabled')
+        self.continue_button.pack(side='left', padx=3)
+        self.end_button = ttk.Button(buttons, text='结束并卸力', command=self.end, state='disabled')
+        self.end_button.pack(side='left', padx=3)
+        self.status = tk.StringVar(value='尚未连接。填写实际小车摆位后初始化。')
+        ttk.Label(frame, textvariable=self.status, wraplength=850, font=('', 11)).pack(anchor='w', pady=12)
+        self.torque = tk.StringVar(value='实测力矩：尚未读取')
+        ttk.Label(frame, textvariable=self.torque).pack(anchor='w')
+        self.progress = ttk.Progressbar(frame, maximum=100)
+        self.progress.pack(fill='x', pady=8)
+        self.joint_status = tk.StringVar(value='关节诊断：等待实测回读；误差=目标−实测，tick为编码器刻度')
+        ttk.Label(frame, textvariable=self.joint_status).pack(anchor='w')
+        joint_frame = ttk.Frame(frame)
+        joint_frame.pack(fill='x', pady=4)
+        columns = ('name', 'id', 'mode', 'goal', 'actual', 'error', 'degrees', 'velocity', 'current', 'pwm', 'voltage')
+        self.joints = ttk.Treeview(joint_frame, columns=columns, show='headings', height=8)
+        headings = ('腿/关节', 'ID', '模式', '目标tick', '实测tick', '误差tick', '误差°', '速度°/s', '电流A', 'PWM%', '电压V')
+        for col, title in zip(columns, headings):
+            self.joints.heading(col, text=title)
+            self.joints.column(col, width=110 if col == 'name' else 75, anchor='center')
+        scroll = ttk.Scrollbar(joint_frame, orient='vertical', command=self.joints.yview)
+        self.joints.configure(yscrollcommand=scroll.set)
+        self.joints.pack(side='left', fill='x', expand=True)
+        scroll.pack(side='right', fill='y')
+        self.joints.tag_configure('large_error', foreground='#b00020')
+        for i, (leg, side, joint) in JOINT_NAMES.items():
+            self.joints.insert('', 'end', iid=str(i), values=(f'{side}{leg}/{joint}', i, *(['—']*9)))
+        self.detail = tk.Text(frame, height=12, state='disabled', wrap='word')
+        self.detail.pack(fill='both', expand=True)
+        ttk.Label(frame, text='日志：matlab_sim/output/cart_push/；结束后先确认卸力结果，再关闭。').pack(anchor='w', pady=(8, 0))
+        root.protocol('WM_DELETE_WINDOW', self.close)
+        root.bind('<Escape>', lambda _: self.end())
+        root.after(50, self.poll)
+
+    def append(self, text):
+        self.detail.configure(state='normal')
+        self.detail.insert('end', text+'\n')
+        self.detail.see('end')
+        self.detail.configure(state='disabled')
+
+    def update_joints(self, joints, timestamp):
+        if not joints:
+            return
+        def number(value, places=2):
+            return '—' if value is None else f'{value:.{places}f}'
+        for j in joints:
+            values = (f'{j["side"]}{j["leg"]}/{j["joint"]}', j['id'], j['mode'],
+                      j['host_goal_tick'], j['actual_tick'], f'{j["error_tick"]:+d}',
+                      number(j['error_deg']), number(j['velocity_deg_s']),
+                      number(j['current_a'], 3), number(j['pwm_percent']), number(j['voltage_v'], 1))
+            self.joints.item(str(j['id']), values=values,
+                             tags=('large_error',) if abs(j['error_tick']) > CART_POSITION_TOLERANCE_TICKS else ())
+        self.joint_status.set(f'最近回读时间 {timestamp:.2f}s（单调时钟）；误差=目标−实测；向下滚动查看后腿，超过{CART_POSITION_TOLERANCE_TICKS} tick标红')
+
+    def initialize(self):
+        try:
+            c = dict(self.config)
+            c.update({key: float(var.get()) for key, var in self.values.items()})
+            # 参数基本合法性在连接设备前检查，完整IK在初始化后用设备限位预检。
+            validate_config(c)
+            self.controller = CartController(c, self.port, self.baud)
+        except Exception as exc:
+            messagebox.showerror('参数错误', str(exc))
+            return
+        self.error = ''
+        self.joint_status.set('新会话初始化中：表内已有数值是上一会话记录，尚未获得新回读')
+        for entry in self.entries:
+            entry.configure(state='disabled')
+        self.init_button.configure(state='disabled')
+        self.end_button.configure(state='normal')
+        self.controller.start()
+
+    def advance(self):
+        self.continue_button.configure(state='disabled')
+        self.controller.commands.put('continue')
+
+    def end(self):
+        if self.controller:
+            self.controller.stop.set()
+            self.continue_button.configure(state='disabled')
+            self.status.set('正在结束并确认卸力……')
+
+    def close(self):
+        if self.controller and self.controller.thread and self.controller.thread.is_alive():
+            self.closing = True
+            self.end()
+        else:
+            self.root.destroy()
+
+    def poll(self):
+        if self.controller:
+            self.controller.last_ui = time.monotonic()
+            while True:
+                try:
+                    e = self.controller.events.get_nowait()
+                except queue.Empty:
+                    break
+                kind = e['kind']
+                if kind == 'state':
+                    self.status.set(e['text'])
+                    self.append(e['text'])
+                    self.continue_button.configure(state='normal' if e['state'] == 'waiting' else 'disabled')
+                elif kind == 'notice':
+                    self.status.set(e['text'])
+                    self.append(e['text'])
+                elif kind == 'plan':
+                    for n, stage in enumerate(e['stages'], 1):
+                        self.append(f'{n}. {stage["name"]}：计划{stage["seconds"]:.1f}s'
+                                    +('；完成后人工确认' if stage['gate'] else ''))
+                    self.append('限位取自实机寄存器；预检不包含机械碰撞与支撑稳定性判定。')
+                elif kind == 'telemetry':
+                    self.torque.set(f'实测力矩：{e["enabled"]}/24 开启')
+                    self.progress['value'] = e['progress']*100
+                    self.update_joints(e.get('joints'), e['monotonic_s'])
+                elif kind == 'joint_snapshot':
+                    self.update_joints(e['joints'], e['monotonic_s'])
+                    self.append(e['reason']+'：'+e['text'])
+                elif kind == 'joint_summary':
+                    self.append(f'关节诊断结束，共{e["samples"]}轮回读；各关节峰值与最低电压已写入events.log。')
+                elif kind == 'error':
+                    self.joint_status.set('任务异常：表内为最近完整回读，不能视为当前状态；详见日志时间戳')
+                    self.error = e['text']
+                    self.status.set('中止：'+self.error)
+                    self.append(self.error)
+                elif kind == 'released':
+                    self.joint_status.set('任务已结束：表内保留结束前最后回读，不代表卸力后的实时位置')
+                    if e['failed']:
+                        text = f'卸力/清理未确认ID：{e["failed"]}'
+                    elif e['changed']:
+                        text = '全部24舵机已回读确认卸力'
+                        self.torque.set('实测力矩：0/24 开启（已确认卸力）')
+                    else:
+                        text = '未写入设备，原有力矩状态未改变'
+                    self.status.set((self.error+'；' if self.error else '')+text)
+                    self.append(text)
+                    self.continue_button.configure(state='disabled')
+                    self.end_button.configure(state='disabled')
+                    self.init_button.configure(state='normal')
+                    for entry in self.entries:
+                        entry.configure(state='normal')
+                    if self.closing:
+                        self.root.destroy()
+                        return
+        self.root.after(50, self.poll)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--port', default=DEFAULT_PORT)
+    parser.add_argument('--baud', type=int, default=1000000)
+    args = parser.parse_args()
+    root = tk.Tk()
+    CartApp(root, args.port, args.baud)
+    root.mainloop()
+
+
+if __name__ == '__main__':
+    main()

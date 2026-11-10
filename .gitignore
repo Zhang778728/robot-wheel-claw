@@ -16,10 +16,11 @@ venv/
 /_archive/
 *.log
 
-# This remote currently contains only the Python initialization suite.
-# Keep the calibration at its existing path because initialization reads it here.
+# Python control entries share calibration and MDH data; MATLAB code stays local.
 /wheel_claw.py
 /matlab_sim/*
 !/matlab_sim/data/
 /matlab_sim/data/*
 !/matlab_sim/data/wheel_claw_calibration.json
+!/matlab_sim/data/four_leg_mdh.json
+!/matlab_sim/data/cart_geometry.json

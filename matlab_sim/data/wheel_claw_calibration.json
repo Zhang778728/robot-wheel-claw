@@ -75,8 +75,8 @@
       }
     },
     "L3": {
-      "left_id": 22,
-      "right_id": 23,
+      "left_id": 23,
+      "right_id": 22,
       "opening_signs": [
         1,
         1
@@ -85,14 +85,14 @@
       "branch_confirmed": false,
       "max_open_deg": 120.0,
       "servos": {
-        "22": {
+        "23": {
           "closed_ticks": 3156,
           "model": 1000,
           "mode": 3,
           "drive": 0,
           "offset": -100
         },
-        "23": {
+        "22": {
           "closed_ticks": 719,
           "model": 1000,
           "mode": 3,
@@ -147,5 +147,16 @@
         "note": "0 to 120 degrees total relative opening; does not confirm encoder directions or turn branch"
       }
     }
-  }
+  },
+  "id_renames": [
+    {
+      "date": "2026-10-22",
+      "old_to_new": {
+        "22": 23,
+        "23": 22
+      },
+      "note": "Physical servos, sides and calibration values unchanged. Historical source_closed/source_open files retain IDs at acquisition; map their IDs through this rename when comparing to current calibration. User confirmed hardware IDs already swapped in Wizard; project data update only.",
+      "hardware_status": "user_confirmed_already_swapped"
+    }
+  ]
 }
