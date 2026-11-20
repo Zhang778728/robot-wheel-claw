@@ -1,4 +1,4 @@
-"""实机 |sin| 对角步态窗口：先公共初始化，再点击开始步态。"""
+"""实机对角短步窗口：先公共初始化与预检，再点击开始步态。"""
 import argparse
 from initialize_robot import DEFAULT_PORT
 import tkinter as tk
@@ -15,21 +15,22 @@ class GaitApp(CartApp):
         self.root, self.port, self.baud = root, port, baud
         self.controller, self.closing, self.error = None, False, ''
         self.config = dict(DEFAULTS)
-        root.title('轮爪机器人 · |sin| 对角步态【实机】')
+        root.title('轮爪机器人 · +X对角短步【实机】')
         root.geometry('1160x820')
         frame = ttk.Frame(root, padding=16)
         frame.pack(fill='both', expand=True)
-        for text in ('公共初始化 → 四腿同步正位左右各开55°（2倍速） → 下蹲过渡 → L1/L4 与 L2/L3 交替抬腿 → 返回初始姿态',
-                     'J1～J3：Position（3）；J4及轮爪：Extended Position（4）。J4保持正位；轮爪张开110°后保持，全程不滚轮。',
-                     '初始化时可靠支撑；放稳后开始步态。起步/收尾会同时调整四足位置，需要外部支撑。',
-                     '这是轮心位置指令，无接触力、机身姿态或防倾倒闭环；不能保证落地稳定行走。',
-                     '关节容差3°（34 tick），每阶段四腿TCP到位≤3 mm。周期为名义值，腿部3倍速，按9°/s、9°/s²约束重定时。'):
+        for text in ('公共初始化 → 轮爪朝向沿+X → 四腿左右各开55° → 必要预弯 → L1/L4与L2/L3交替 → 保持站姿',
+                     '默认轮心抬升50 mm、每只脚地面落点前进20 mm。支撑脚按地面不滑规划，腿部关节配合机身前进。',
+                     'J1～J3模式3，J4及轮爪模式4。保留左右间距，J4补偿腿姿保持朝向；轮爪保持110°开度、不滚动。',
+                     '预弯填0时自动搜索0～20 mm的可行值。初始化和起步转向/开爪需可靠外部支撑。',
+                     '50 mm是轮心相对支撑高度的抬升；无爪尖接触、机身定位或防倾倒闭环，不能保证真实离地间隙或稳定行走。',
+                     '关节9°/s、9°/s²约束重定时。落地目标到位≤3 mm、朝向≤3°且停稳后自动换相，名义周期不是实际周期。'):
             ttk.Label(frame, text=text, wraplength=1100).pack(anchor='w', pady=2)
         fields = ttk.Frame(frame)
         fields.pack(fill='x', pady=10)
         self.values, self.entries = {}, []
-        for n, (key, label) in enumerate((('stride_mm', '步幅 / mm'), ('lift_mm', '抬腿高度 / mm'),
-                                         ('crouch_mm', '下蹲量 / mm'), ('cycles', '完整周期数'),
+        for n, (key, label) in enumerate((('stride_mm', '地面落点前进 / mm'), ('lift_mm', '轮心抬升 / mm'),
+                                         ('crouch_mm', '预弯 / mm（0自动）'), ('cycles', '完整周期数'),
                                          ('period_s', '名义周期 / s'))):
             row, col = divmod(n, 3)
             ttk.Label(fields, text=label).grid(row=row, column=col*2, padx=6, pady=5)

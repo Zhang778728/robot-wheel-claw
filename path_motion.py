@@ -27,11 +27,11 @@ DEFAULT_SMOOTHING_MM = 6.0
 TICK_DEG = 360 / 4096
 VELOCITY_UNIT = 0.229 * 6
 # 每段接收显式保留200 ms预算；全轮控制周期仍有300 ms故障阈值。
-# 1 Mbps/23台三段实测中位125 ms，PERIOD只是目标，不保证达到20 Hz。
+# PERIOD只是目标，不保证达到20 Hz；实际各段耗时写入通信计时。
 SYNC_READ_TIMEOUT_MS = 200
 # 模式、力矩/报警、运动遥测每轮新读；配置另行低频核验。
-FEEDBACK_WINDOWS = ((10, 2), (64, 7), (98, 49))
-CONFIG_WINDOW = (20, 72)  # 至地址91，完整包含90起的2字节前馈参数。
+FEEDBACK_WINDOWS = ((10, 2), (64, 83))
+CONFIG_WINDOW = (20, 24)  # 偏移及PWM/电流上限；PID已由64～146逐轮读取。
 CONFIG_READ_PERIOD = 2.0
 PATH_POSITION_TOLERANCE_DEG = 3.0
 # 向下取整：34 tick约2.99°，35 tick已超过3°。仅用于初始化后的任务。
@@ -489,6 +489,7 @@ class Hardware:
         self.rx_pending = False
         self.last_sent = {}
         self.last_read_failure = None
+        self.last_read_timing = {}
 
     def initialize(self, cancel):
         began = time.monotonic()
@@ -566,8 +567,19 @@ class Hardware:
 
     def read(self):
         began = time.monotonic()
+        self.last_read_timing = dict(segments=[], complete=False)
+        clock_started = time.perf_counter()
+        try:
+            rows = self._read_cycle(began)
+            self.last_read_timing['complete'] = True
+            return rows
+        finally:
+            self.last_read_timing['total_ms'] = (time.perf_counter()-clock_started)*1000
+
+    def _read_cycle(self, began):
         refresh = (self.config_read_at is None or
                    began-self.config_read_at >= CONFIG_READ_PERIOD)
+        self.last_read_timing['config_refresh'] = refresh
         rows = {i: dict(self.config_cache.get(i, {})) for i in self.ids}
         self.rx_pending = True
         for bus, ids, packets, reader, start, length in self.readers:
@@ -597,10 +609,24 @@ class Hardware:
         for i in ids:
             self.reader.data_dict[i] = []
         self.rx_pending = True
-        result = self.reader.txPacket()
+        timing = dict(port=bus.port_name, address=start, size=length, count=len(ids),
+                      tx_ms=0., rx_ms=0., result=None, complete=False)
+        self.last_read_timing['segments'].append(timing)
+        began = time.perf_counter()
+        try:
+            result = self.reader.txPacket()
+        finally:
+            timing['tx_ms'] = (time.perf_counter()-began)*1000
+        timing['result'] = int(result)
         if result == bus.sdk.COMM_SUCCESS:
             bus.port.setPacketTimeoutMillis(SYNC_READ_TIMEOUT_MS)
-            result = self.reader.rxPacket()
+            began = time.perf_counter()
+            timing['result'] = None  # 接收抛异常时不能保留发送成功码冒充收取成功。
+            try:
+                result = self.reader.rxPacket()
+                timing['result'] = int(result)
+            finally:
+                timing['rx_ms'] = (time.perf_counter()-began)*1000
         if result != bus.sdk.COMM_SUCCESS:
             missing = [i for i in ids if len(self.reader.data_dict.get(i, [])) != length]
             self.last_read_failure = dict(self.status_packets.failure or
@@ -640,6 +666,7 @@ class Hardware:
             for key in ('pwm_raw', 'current_raw', 'goal_pwm', 'goal_current'):
                 if key in rows[i] and rows[i][key] >= 32768:
                     rows[i][key] -= 65536
+        timing['complete'] = True
         return rows
 
     def send(self, targets):
@@ -794,7 +821,7 @@ class Controller:
                              *[f'voltage_v_{i}' for i in self.ids],
                              *[f'feedback_goal_{i}' for i in self.moving_ids],
                              *[f'{key}_{i}' for key in TRACE_FIELDS for i in self.moving_ids],
-                             'config_age_s',
+                             'config_age_s', 'communication_timing_json',
                              'speed_scale', 'follow_scale', 'follow_waiting'])
             while not self.is_set():
                 begin = time.monotonic()
@@ -966,6 +993,7 @@ class Controller:
                                  *[feedback_targets[i] for i in self.moving_ids],
                                  *[rows[i].get(key, '') for key in TRACE_FIELDS for i in self.moving_ids],
                                  max(rows[i].get('config_age_s', 0) for i in self.ids),
+                                 json.dumps(getattr(self.io, 'last_read_timing', {}), separators=(',', ':')),
                                  speed_scale, follow_scale, follower.waiting])
                 log.flush()
                 self.emit('telemetry', xy=self.position.copy(), phase=phase,
@@ -992,6 +1020,7 @@ class Controller:
             if detail is None:
                 detail = getattr(getattr(self.io, 'bus', None), 'last_read_failure', None)
             self.emit('error', text=str(exc), traceback=traceback.format_exc(),
+                      communication_timing=getattr(self.io, 'last_read_timing', {}),
                       last_complete_feedback=last_feedback,
                       initialization_feedback=getattr(exc, 'initialization_feedback', None),
                       **({'communication': detail} if detail is not None else {}))
