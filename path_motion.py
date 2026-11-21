@@ -135,11 +135,11 @@ def settings(legs=None):
     expected = np.array([[init.TARGETS[i] for i in ids] for ids in init.LEGS.values()])
     if zero.shape != (4, 4) or not np.array_equal(zero, expected):
         raise ValueError('MATLAB编码器零位与初始化目标不一致，不能规划实机转向')
-    if (data['mdh_a_mm'] != [0, 97, 97, 0] or data['mdh_d_mm'] != [0, 0, 10, 78]
+    if (data['mdh_a_mm'] != [0, 97, 90.5, 0] or not np.allclose(data['mdh_d_mm'], [0, 0, 10, math.sqrt(72**2-10**2)], rtol=0, atol=1e-9)
             or data['mdh_alpha_deg'] != [0, 90, 0, -90]
             or data['mdh_joint_sign'] != [1, 1, 1, 1]
             or data['mdh_theta_offset_deg'] != [0, 90, -90, 180]
-            or data['tool_translation_mm'] != [0, 0, 217]
+            or data['tool_translation_mm'] != [0, 0, 172]
             or data.get('tool_rotation_matrix') != [[-1, 0, 0], [0, 0, 1], [0, 1, 0]]
             or cfg.get('rolling_forward_axis_tcp') != [1, 0, 0]
             or data['ticks_per_turn'] != 4096):
@@ -155,8 +155,8 @@ def settings(legs=None):
     vals = [vals[0], vals[1]*scale, vals[2]*scale**2, vals[3]*scale, vals[4]*scale**2]
     if not all(math.isfinite(v) and v > 0 for v in vals):
         raise ValueError('倍率后的速度和加速度必须为有限正数')
-    if cfg['ground_z_mm'] != -392 or cfg['body_yaw_deg'] != 0:
-        raise ValueError('本入口固定初始机身方向和Z=-392地面')
+    if abs(cfg['ground_z_mm']+data['mdh_a_mm'][2]+data['mdh_d_mm'][3]+data['tool_translation_mm'][2]) > 1e-9 or cfg['body_yaw_deg'] != 0:
+        raise ValueError('本入口轮心平面须与共享模型零位高度一致，机身初始方向须为0')
     sign = np.asarray(cfg['left_forward_sign'], dtype=float)
     phi = np.asarray(data['mount_yaw_deg'], dtype=float)
     if (sign.shape != (4,) or not np.all(np.isin(sign, [-1, 1]))
@@ -217,7 +217,7 @@ class Plan:
     def save(self, path):
         np.savez_compressed(path, raw=self.raw, smoothed=self.points, time=self.time,
                             distance=self.distance, heading_rad=self.heading,
-                            ground_z_mm=-392, position_kind='command estimate')
+                            ground_z_mm=json.loads((ROOT / 'matlab_sim/data/four_leg_mdh.json').read_text(encoding='utf-8-sig'))['planar_motion']['ground_z_mm'], position_kind='command estimate')
 
 
 def make_plan(raw, start, cfg=None, smoothing_mm=DEFAULT_SMOOTHING_MM):
@@ -530,9 +530,10 @@ class Hardware:
         progress('所选舵机状态组读已通过，开始配置')
         init.check_cancel(cancel)
         self.mutated = True
-        targets = init.initialize(self.bus, rows, init.INITIALIZE_SPEED_DEG_S,
+        targets = init.initialize(self.bus, rows, getattr(self, 'initialization_speed', init.INITIALIZE_SPEED_DEG_S),
                                   targets=targets, wheel_refs=refs, cancel=cancel,
-                                  wheel_speed=init.WHEEL_SPEED_DEG_S, read_state=self.read,
+                                  wheel_speed=getattr(self, 'initialization_wheel_speed', init.WHEEL_SPEED_DEG_S), read_state=self.read,
+                                  speed_limit_deg_s=getattr(self, 'initialization_speed_limit', 10.),
                                   operating_modes=self.operating_modes, progress=progress)
         progress('回零完成，配置轨迹速度与通信看门狗')
         for i, value in units.items():

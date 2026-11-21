@@ -8,14 +8,13 @@ from tkinter import ttk, messagebox
 
 from cart_motion import (CartController, cart_defaults, validate_config, JOINT_NAMES,
                          CART_POSITION_TOLERANCE_DEG, CART_POSITION_TOLERANCE_TICKS,
-                         CART_TCP_TOLERANCE_MM, CART_BODY_TCP_TOLERANCE_MM, OPEN_PHASE_TOLERANCE_DEG,
-                         L2_ENCODER_IDS, ENCODER_MAX_STEP_TICKS, ROD_APPROACH_TCP_TOLERANCE_MM)
+                         CART_TCP_TOLERANCE_MM, CART_BODY_TCP_TOLERANCE_MM, OPEN_PHASE_TOLERANCE_DEG, ROD_OPEN_PHASE_TOLERANCE_DEG,
+                         L2_ENCODER_IDS, ENCODER_MAX_STEP_TICKS, ROD_TCP_TOLERANCE_MM)
 
 class CartApp:
     def __init__(self, root, port, baud, prepare_l2=False, prepare_hold=False, adjust_l2=False, legacy_cart=False):
         self.root, self.port, self.baud = root, port, baud
         self.controller = None
-        self.precision_offer = None
         self.closing = False
         self.error = ''
         # Default entry uses the user-specified rod task; the completed old sequence remains opt-in.
@@ -28,7 +27,7 @@ class CartApp:
         rod_mode = self.config.get('cart_profile') == 'rod_task'
         self.encoder_widgets, self.encoder_values, self.encoder_actual, self.encoder_bounds = [], {}, {}, {}
         self.encoder_targets, self.encoder_generation, self.encoder_ready = {}, None, False
-        root.title('轮爪机器人 · L2新杆接入 / J4保持【实机】' if rod_mode else '轮爪机器人 · 左前腿完整接入流程【实机】')
+        root.title('轮爪机器人 · 双前腿依次接杆 / J4保持【实机】' if rod_mode else '轮爪机器人 · 左前腿完整接入流程【实机】')
         if prepare_l2:
             root.title('L2手动示教准备 · 下蹲/右后移后仅L2卸力【实机】')
         if prepare_hold:
@@ -39,7 +38,7 @@ class CartApp:
         frame = ttk.Frame(root, padding=16)
         frame.pack(fill='both', expand=True)
         ttk.Label(frame, text=('初始化 → 下蹲 → 右后平移 → 24台保持 → 手动调节L2编码器' if adjust_l2 else
-                              ('下蹲 → 右后移 → 收臂 → 转90°/各开60° → 杆下50 mm → 上升 → 闭爪 → 转回' if rod_mode else '下蹲 → 右后平移 → L2试抬 → 侧外抬高并开爪 → 把手上方 → 下抓 → 闭爪保持')),
+                              ('下蹲/右后移 → 左腿试抬、转爪张开、补偿接近、上抬合爪 → 后腿伸展/L2协调支撑 → 右腿接入 → 双爪保持' if rod_mode else '下蹲 → 右后平移 → L2试抬 → 侧外抬高并开爪 → 把手上方 → 下抓 → 闭爪保持')),
                   font=('', 13)).pack(anchor='w', pady=(0, 12))
         ttk.Label(frame, text=('可靠支撑后初始化；自动完成下蹲、右后移，保持全部力矩。调节目标只在点击应用或±按钮后发送。' if adjust_l2 else '初始化时可靠支撑；到位后放稳，再开始抬腿。当前TCP作为轮爪中心。')).pack(anchor='w')
         if not adjust_l2:
@@ -50,13 +49,14 @@ class CartApp:
         if not adjust_l2:
             ttk.Label(frame, text=f'下蹲/机身平移TCP容差≤{CART_BODY_TCP_TOLERANCE_MM:g} mm；试抬容差≤min(3 mm, 试抬高度/3)。').pack(anchor='w')
         if not adjust_l2:
-            ttk.Label(frame, text=f'开爪及张开保持时，两侧合计相位允许误差≤{OPEN_PHASE_TOLERANCE_DEG:g}°。').pack(anchor='w')
+            ttk.Label(frame, text=f'开爪及张开保持时，两侧合计相位允许误差≤{(ROD_OPEN_PHASE_TOLERANCE_DEG if rod_mode else OPEN_PHASE_TOLERANCE_DEG):g}°。').pack(anchor='w')
         if not adjust_l2:
-            ttk.Label(frame, text=('J1朝+X、J4保持；收臂J2顺时针/J3逆时针，末段按竖直上升求解，可反向配合。' if rod_mode else f'恢复左前腿7阶段流程；倍率默认{self.config["motion_speed_scale"]:g}。闭爪完成保持24台力矩，不抬右前腿。')).pack(anchor='w')
+            ttk.Label(frame, text=('左腿抬臂时J1提前在80%进度朝正+X，J2/J3同时抬臂；支撑复位时允许J1协调转动；右腿朝杆内侧抓点；两腿J4保持初始化。' if rod_mode else f'恢复左前腿7阶段流程；倍率默认{self.config["motion_speed_scale"]:g}。闭爪完成保持24台力矩，不抬右前腿。')).pack(anchor='w')
         if not adjust_l2:
-            ttk.Label(frame, text=('杆：X560、Y0、离地580、长300、直径22.5 mm；准备后机身原点离地395 mm，杆Z=185 mm。' if rod_mode else '旧车默认：X=620 mm、轴高295 mm、管径约5 mm；轮爪侧外绕行，参数须与实物一致。')).pack(anchor='w')
+            ttk.Label(frame, text=(f'杆：X{self.config["near_handle_x_mm"]:g}、Y{self.config["center_y_mm"]:g}、离地{self.config["handle_axis_height_mm"]:g}、长{self.config["width_mm"]:g}、直径{self.config["handle_diameter_mm"]:g} mm；准备后机身原点离地{self.config["rod_body_origin_height_after_prepare_mm"]:g} mm，杆Z={self.config["handle_axis_height_mm"]-self.config["rod_body_origin_height_after_prepare_mm"]:g} mm。'  if rod_mode else '旧车默认：X=620 mm、轴高295 mm、管径约5 mm；轮爪侧外绕行，参数须与实物一致。')).pack(anchor='w')
         if rod_mode:
-            ttk.Label(frame, text=f'杆下50 mm停靠点：模型到位容差≤{ROD_APPROACH_TCP_TOLERANCE_MM:g} mm；接入/闭爪/转回≤3 mm。停靠后仍需人工确认。').pack(anchor='w')
+            ttk.Label(frame, text=f'实验Z补偿：{self.config.get("rod_z_compensation_mm",0):g} mm；模型接入目标Z={self.config["handle_axis_height_mm"]-self.config["rod_body_origin_height_after_prepare_mm"]+self.config.get("rod_z_compensation_mm",0):g} mm，不代表实物高度。').pack(anchor='w')
+            ttk.Label(frame, text=f'持杆支撑调整、停靠、接入及合爪：TCP位置误差≤{ROD_TCP_TOLERANCE_MM:g} mm自动接受，不弹误差确认；阶段继续仍由你确认。').pack(anchor='w')
         fields = ttk.Frame(frame)
         fields.pack(fill='x', pady=12)
         self.values, self.entries = {}, []
@@ -64,7 +64,7 @@ class CartApp:
                   ('capture_axis_distance_mm', '下抓后轮心高于把手 / mm'),
                   ('body_lower_mm', '先下蹲 / mm'), ('body_back_mm', '机身后移 / mm（正值向后）'),
                   ('body_right_mm', '机身右移 / mm（正值向右）'), ('body_speed_mm_s', '机身移动速度 / mm/s'),
-                  ('probe_lift_mm', 'L2试抬高度 / mm'), ('motion_speed_scale', '运动倍率 / 0.1～2'),
+                  ('probe_lift_mm', 'L2试抬高度 / mm'), ('motion_speed_scale', '运动倍率 / 0.1～4' if rod_mode else '运动倍率 / 0.1～2'),
                   ('tcp_speed_mm_s', '接近与下抓基准速度 / mm/s'),
                   ('preopen_raise_mm', '张开前轮心额外抬高 / mm')]
         if not (prepare_l2 or prepare_hold or adjust_l2):
@@ -73,6 +73,8 @@ class CartApp:
                       ('handle_axis_height_mm', '把手轴线离地高度 / mm')] + labels
         if rod_mode:
             labels = [(key, label) for key, label in labels if key in ('body_lower_mm', 'body_back_mm', 'body_right_mm', 'body_speed_mm_s', 'motion_speed_scale')]
+            labels.append(('rod_z_compensation_mm','实验Z补偿 / mm（0～70）'))
+            labels.extend([('rod_balance_extra_back_mm','额外后移 / mm'),('rod_balance_extra_right_mm','额外右移 / mm'),('rod_right_clearance_mm','右腿开爪前抬高 / mm'),('rod_capture_speed_scale','接入倍率 / 0.1～2')])
         if adjust_l2:
             labels = []  # Preparation uses the existing fixed defaults; only L2 ticks are editable here.
         for n, (key, label) in enumerate(labels):
@@ -84,7 +86,7 @@ class CartApp:
             entry.grid(row=row, column=col*2+1, padx=6)
             self.entries.append(entry)
         if not adjust_l2:
-            ttk.Label(frame, text=('先ID10−90°/ID11+90°，再各开60°；杆下50 mm人工核对后上升，闭合后反转90°。高度尚有98 mm模型/实测差异，未自动补偿。' if rod_mode else f'左臂抬高中ID10张开60°，ID11保持；轮心高于扶手100 mm＋额外抬高量（默认{100+self.config["preopen_raise_mm"]:g} mm）→ 下抓到位后ID10闭合。几何接入不等于已夹紧或能够承重。'),
+            ttk.Label(frame, text=('L2先试抬40 mm再转爪张开；最后连续上抬70 mm并回缩10 mm（接近点不变，终点降低10 mm）。左爪抓稳后：三足着地、L2持杆，分段恢复后腿伸展与机身位置（≤3 mm/s）；每段暂停确认。右腿先离地再转爪张开，接近杆下30 mm后连续上抬并回缩10 mm接入；双爪抓稳后保持。' if rod_mode else f'左臂抬高中ID10张开60°，ID11保持；轮心高于扶手100 mm＋额外抬高量（默认{100+self.config["preopen_raise_mm"]:g} mm）→ 下抓到位后ID10闭合。几何接入不等于已夹紧或能够承重。'),
                       wraplength=850).pack(anchor='w')
         ttk.Label(frame, text='人工确认前请检查前爪接触、机身支撑和运动空间；程序没有接触力或稳定性反馈。',
                   wraplength=850).pack(anchor='w', pady=(2, 10))
@@ -231,22 +233,6 @@ class CartApp:
         self.controller.start()
 
     def advance(self):
-        offer = self.precision_offer
-        if offer is not None:
-            endpoint = offer['endpoint']
-            confirmed = messagebox.askyesno(
-                '确认实物位置后接受本阶段残差',
-                f"当前阶段：{endpoint['stage']}\n"
-                f"模型轮心误差：{endpoint['error_mm']:.2f} mm；自动要求≤{endpoint['tolerance_mm']:g} mm。\n"
-                '请确认实物已对准；若为接入阶段，杆已进入爪内，且支撑稳定。\n'
-                '接受只适用于本阶段≤20 mm的位置残差；设备、关节停稳、几何及轮爪相位检查仍须通过。\n'
-                '确认后仍停在原阶段确认点，不立即执行下一段动作。是否接受？', parent=self.root)
-            if not confirmed:
-                return
-            self.continue_button.configure(state='disabled')
-            self.controller.commands.put(dict(kind='accept_precision',stage_index=offer['stage_index']))
-            self.precision_offer = None
-            return
         self.continue_button.configure(state='disabled')
         self.controller.commands.put('continue')
 
@@ -278,10 +264,8 @@ class CartApp:
                         self.set_encoder_enabled(False)
                     self.status.set(e['text'])
                     self.append(e['text'])
-                    self.precision_offer = e if e['state'] == 'precision_hold' else None
-                    self.continue_button.configure(
-                        text='确认实物位置 / 接受本阶段误差' if self.precision_offer else '2 确认稳定 / 继续下一阶段',
-                        state='normal' if e['state'] in ('waiting', 'precision_hold') else 'disabled')
+                    self.continue_button.configure(text='2 确认稳定 / 继续下一阶段',
+                                                   state='normal' if e['state'] == 'waiting' else 'disabled')
                     if self.prepare_hold and e['state'] == 'waiting' and not self.closing and not self.controller.stop.is_set():
                         self.advance()
                 elif kind == 'notice':

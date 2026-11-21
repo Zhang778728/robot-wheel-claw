@@ -557,7 +557,7 @@ def check_cancel(cancel):
 
 
 def initialize(bus, rows, speed, max_move=180.0, targets=None, wheel_refs=None, *, cancel=None,
-               wheel_speed=WHEEL_SPEED_DEG_S, read_state=None, operating_modes=None, progress=None):
+               wheel_speed=WHEEL_SPEED_DEG_S, read_state=None, operating_modes=None, progress=None, speed_limit_deg_s=10.):
     """执行实机初始化：卸力配置、使能力矩、低速移动并检查到位。
 
     bus 是已打开的通信对象；rows 为初始化前读数；speed 为速度上限
@@ -582,8 +582,10 @@ def initialize(bus, rows, speed, max_move=180.0, targets=None, wheel_refs=None, 
         for i in close:
             check_position(i, close[i], rows[i], max_move, upright)
     validate(rows, max_move, targets, wheel_refs, operating_modes=modes)  # 全部设备检查后才写入。
-    if not math.isfinite(speed) or not 1.374 <= speed <= 10:
-        raise ValueError('速度必须为 1.374～10 °/s')
+    if not math.isfinite(speed_limit_deg_s) or not 10 <= speed_limit_deg_s <= 20:
+        raise ValueError('初始化任务速度上限必须为10～20 °/s')
+    if not math.isfinite(speed) or not 1.374 <= speed <= speed_limit_deg_s:
+        raise ValueError(f'速度必须为 1.374～{speed_limit_deg_s:g} °/s')
     if not math.isfinite(wheel_speed) or not 1.374 <= wheel_speed <= 10:
         raise ValueError('轮爪初始化速度必须为 1.374～10 °/s')
     speed_units = max(1, math.floor(speed / (0.229 * 6)))

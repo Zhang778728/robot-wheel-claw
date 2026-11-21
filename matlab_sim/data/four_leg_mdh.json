@@ -1,6 +1,6 @@
 {
-  "model_id": "four_leg_craig_mdh_mechanical_v5_tcp_yz_2026_10_25",
-  "source": "v5 restored on 2026-10-26: original Craig MDH and TCP Y/Z swap. J3 theta=q3-90 deg; encoder q3=(e3-180 deg), encoder signs updated on 2026-10-27: all four J2 (ID1/ID7/ID19/ID13) -1, others retain +1. Experimental J3 offsets and inter-frame rotation withdrawn. L3 rolling polarity correction retained.",
+  "model_id": "four_leg_craig_mdh_measured_2026_11_20",
+  "source": "2026-11-20 measured lengths supersede old geometry; see geometry_measurement_note. Prior axis/zero conventions retained: v5 restored on 2026-10-26: original Craig MDH and TCP Y/Z swap. J3 theta=q3-90 deg; encoder q3=(e3-180 deg), encoder signs updated on 2026-10-27: all four J2 (ID1/ID7/ID19/ID13) -1, others retain +1. Experimental J3 offsets and inter-frame rotation withdrawn. L3 rolling polarity correction retained.",
   "convention": "Craig modified DH",
   "length_unit": "mm",
   "input_angles": "mechanical relative q; theta = joint_sign * q + theta_offset",
@@ -19,7 +19,7 @@
   "mdh_a_mm": [
     0,
     97,
-    97,
+    90.5,
     0
   ],
   "mdh_alpha_deg": [
@@ -32,12 +32,12 @@
     0,
     0,
     10,
-    78
+    71.30217387990355
   ],
   "tool_translation_mm": [
     0,
     0,
-    217
+    172
   ],
   "leg_order": [
     "L1 RF",
@@ -154,7 +154,7 @@
   "encoder_joint_sign_note": "2026-10-27 user physical checks near mechanical zero: downstream motion toward L1 rear-left, L2 rear-right, L3 front-left and L4 front-right is model +q. J2 encoders ID1/7/19/13 decrease; J3 encoders ID2/8/20/14 increase. All four encoder sign rows are [1,-1,1,1]. J1/J4 retain existing +1 signs, not newly verified in this check. Encoder zeros, MDH signs, Drive Mode and Homing Offset are unchanged by this direction correction.",
   "ticks_per_turn": 4096,
   "planar_motion": {
-    "ground_z_mm": -392,
+    "ground_z_mm": -333.80217387990353,
     "wheel_radius_mm": 60,
     "wheel_speed_deg_s": 7,
     "wheel_accel_deg_s2": 2,
@@ -198,5 +198,6 @@
       0
     ]
   ],
-  "tcp_frame_note": "R_4_TCP columns are TCP axes in J4. At mechanical zero TCP axes are [+u,-w,+v]. Rolling forward is TCP +X; wheel normal is TCP +Z; J4 steering axis is TCP +Y."
+  "tcp_frame_note": "R_4_TCP columns are TCP axes in J4. At mechanical zero TCP axes are [+u,-w,+v]. Rolling forward is TCP +X; wheel normal is TCP +Z; J4 steering axis is TCP +Y.",
+  "geometry_measurement_note": "2026-11-20 user confirms all legs: physical J2-J3 centers90.5 mm, physical J3-J4 centers72 mm, J4-TCP172 mm; TCP on J4 axis. Prior260 mm retracted. Existing lateral d3=10 mm retained pending remeasurement; axial d4=sqrt(72^2-10^2). J1-J2=97 mm and hip locations retained. Encoder zeros/signs unchanged. Not a complete physical calibration."
 }

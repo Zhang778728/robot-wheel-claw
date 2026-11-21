@@ -74,7 +74,7 @@ class PathCanvas:
         ttk.Label(root, text=f'初始化到位：≤{POSITION_TOLERANCE*360/4096:.2f}°并停稳；'
                             f'完成后轨迹关节容差：{PATH_POSITION_TOLERANCE_DEG:g}°；轮爪闭合相位单独检查。',
                   padding=(12, 4)).pack(anchor='w')
-        ttk.Label(root, text='轮心 Z = −392 mm  |  沿TCP +X滚动；零位+Y向下、+Z沿轮轴  |  机身朝向固定；左键画线、右键拖动、滚轮缩放',
+        ttk.Label(root, text='轮心 Z 按共享MDH零位计算  |  沿TCP +X滚动；零位+Y向下、+Z沿轮轴  |  机身朝向固定；左键画线、右键拖动、滚轮缩放',
                   padding=(12, 4)).pack(anchor='w')
         self.canvas = tk.Canvas(root, background='#f7f9fc', highlightthickness=0)
         self.canvas.pack(fill='both', expand=True, padx=10, pady=8)
