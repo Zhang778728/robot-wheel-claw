@@ -6,10 +6,10 @@ import time
 import tkinter as tk
 from tkinter import ttk, messagebox
 
-from cart_motion import (CartController, cart_defaults, validate_config, JOINT_NAMES,
+from cart_motion import (CartController, cart_defaults, validate_config, rod_l1_pose_reference, JOINT_NAMES,
                          CART_POSITION_TOLERANCE_DEG, CART_POSITION_TOLERANCE_TICKS,
-                         CART_TCP_TOLERANCE_MM, CART_BODY_TCP_TOLERANCE_MM, OPEN_PHASE_TOLERANCE_DEG, ROD_OPEN_PHASE_TOLERANCE_DEG,
-                         L2_ENCODER_IDS, ENCODER_MAX_STEP_TICKS, ROD_TCP_TOLERANCE_MM)
+                         CART_TCP_TOLERANCE_MM, OPEN_PHASE_TOLERANCE_DEG, ROD_OPEN_PHASE_TOLERANCE_DEG,
+                         L2_ENCODER_IDS, ENCODER_MAX_STEP_TICKS)
 
 class CartApp:
     def __init__(self, root, port, baud, prepare_l2=False, prepare_hold=False, adjust_l2=False, legacy_cart=False):
@@ -38,7 +38,7 @@ class CartApp:
         frame = ttk.Frame(root, padding=16)
         frame.pack(fill='both', expand=True)
         ttk.Label(frame, text=('初始化 → 下蹲 → 右后平移 → 24台保持 → 手动调节L2编码器' if adjust_l2 else
-                              ('下蹲/右后移 → 左腿试抬、转爪张开、补偿接近、上抬合爪 → 后腿伸展/L2协调支撑 → 右腿接入 → 双爪保持' if rod_mode else '下蹲 → 右后平移 → L2试抬 → 侧外抬高并开爪 → 把手上方 → 下抓 → 闭爪保持')),
+                              ('下蹲/右后移 → 左腿抬臂开爪接入 → 左后偏置/L2支撑 → 右腿抬臂开爪接入 → 确认双爪抓稳 → 后腿协调/机身回中 → 保持' if rod_mode else '下蹲 → 右后平移 → L2试抬 → 侧外抬高并开爪 → 把手上方 → 下抓 → 闭爪保持')),
                   font=('', 13)).pack(anchor='w', pady=(0, 12))
         ttk.Label(frame, text=('可靠支撑后初始化；自动完成下蹲、右后移，保持全部力矩。调节目标只在点击应用或±按钮后发送。' if adjust_l2 else '初始化时可靠支撑；到位后放稳，再开始抬腿。当前TCP作为轮爪中心。')).pack(anchor='w')
         if not adjust_l2:
@@ -47,16 +47,19 @@ class CartApp:
         if not adjust_l2:
             ttk.Label(frame, text=f'推车关节允许误差：{CART_POSITION_TOLERANCE_DEG:g}°（≤{CART_POSITION_TOLERANCE_TICKS} tick）；模型TCP到位容差≤{CART_TCP_TOLERANCE_MM:g} mm。').pack(anchor='w')
         if not adjust_l2:
-            ttk.Label(frame, text=f'下蹲/机身平移TCP容差≤{CART_BODY_TCP_TOLERANCE_MM:g} mm；试抬容差≤min(3 mm, 试抬高度/3)。').pack(anchor='w')
-        if not adjust_l2:
             ttk.Label(frame, text=f'开爪及张开保持时，两侧合计相位允许误差≤{(ROD_OPEN_PHASE_TOLERANCE_DEG if rod_mode else OPEN_PHASE_TOLERANCE_DEG):g}°。').pack(anchor='w')
         if not adjust_l2:
-            ttk.Label(frame, text=('左腿抬臂时J1提前在80%进度朝正+X，J2/J3同时抬臂；支撑复位时允许J1协调转动；右腿朝杆内侧抓点；两腿J4保持初始化。' if rod_mode else f'恢复左前腿7阶段流程；倍率默认{self.config["motion_speed_scale"]:g}。闭爪完成保持24台力矩，不抬右前腿。')).pack(anchor='w')
+            ttk.Label(frame, text=('左腿参考采集姿势、J3负向弯曲；J1在80%进度提前对准抓点，J2/J3同时抬臂；支撑复位时允许J1协调转动；右腿朝杆内侧抓点；两腿J4保持初始化。' if rod_mode else f'恢复左前腿7阶段流程；倍率默认{self.config["motion_speed_scale"]:g}。闭爪完成保持24台力矩，不抬右前腿。')).pack(anchor='w')
         if not adjust_l2:
-            ttk.Label(frame, text=(f'杆：X{self.config["near_handle_x_mm"]:g}、Y{self.config["center_y_mm"]:g}、离地{self.config["handle_axis_height_mm"]:g}、长{self.config["width_mm"]:g}、直径{self.config["handle_diameter_mm"]:g} mm；准备后机身原点离地{self.config["rod_body_origin_height_after_prepare_mm"]:g} mm，杆Z={self.config["handle_axis_height_mm"]-self.config["rod_body_origin_height_after_prepare_mm"]:g} mm。'  if rod_mode else '旧车默认：X=620 mm、轴高295 mm、管径约5 mm；轮爪侧外绕行，参数须与实物一致。')).pack(anchor='w')
+            ttk.Label(frame, text=(f'杆：X{self.config["near_handle_x_mm"]:g}、Y{self.config["center_y_mm"]:g}、离地{self.config["handle_axis_height_mm"]:g}、长{self.config["width_mm"]:g}、直径{self.config["handle_diameter_mm"]:g} mm；机身原点离地参考值{self.config["rod_body_origin_height_after_prepare_mm"]:g} mm（非实时测量），杆Z={self.config["handle_axis_height_mm"]-self.config["rod_body_origin_height_after_prepare_mm"]:g} mm。'  if rod_mode else '旧车默认：X=620 mm、轴高295 mm、管径约5 mm；轮爪侧外绕行，参数须与实物一致。')).pack(anchor='w')
         if rod_mode:
-            ttk.Label(frame, text=f'实验Z补偿：{self.config.get("rod_z_compensation_mm",0):g} mm；模型接入目标Z={self.config["handle_axis_height_mm"]-self.config["rod_body_origin_height_after_prepare_mm"]+self.config.get("rod_z_compensation_mm",0):g} mm，不代表实物高度。').pack(anchor='w')
-            ttk.Label(frame, text=f'持杆支撑调整、停靠、接入及合爪：TCP位置误差≤{ROD_TCP_TOLERANCE_MM:g} mm自动接受，不弹误差确认；阶段继续仍由你确认。').pack(anchor='w')
+            ttk.Label(frame, text=f'实验Z补偿：L2={self.config["rod_z_compensation_mm"]:g} mm，L1={self.config["rod_l1_z_compensation_mm"]:g} mm；各自补偿均需通过逆解，不代表实物高度。').pack(anchor='w')
+            pose = rod_l1_pose_reference(self.config)
+            if pose is not None:
+                self.pose_summary = tk.StringVar()
+                self.refresh_pose_summary()
+                ttk.Label(frame, textvariable=self.pose_summary, wraplength=1000).pack(anchor='w')
+            ttk.Label(frame, text=f'持杆支撑调整、停靠、接入及合爪：TCP位置误差≤{CART_TCP_TOLERANCE_MM:g} mm自动接受，不弹误差确认；阶段继续仍由你确认。').pack(anchor='w')
         fields = ttk.Frame(frame)
         fields.pack(fill='x', pady=12)
         self.values, self.entries = {}, []
@@ -73,7 +76,9 @@ class CartApp:
                       ('handle_axis_height_mm', '把手轴线离地高度 / mm')] + labels
         if rod_mode:
             labels = [(key, label) for key, label in labels if key in ('body_lower_mm', 'body_back_mm', 'body_right_mm', 'body_speed_mm_s', 'motion_speed_scale')]
-            labels.append(('rod_z_compensation_mm','实验Z补偿 / mm（0～70）'))
+            labels.extend([('rod_z_compensation_mm','L2实验Z补偿 / mm（0～70）'),
+                           ('rod_l1_z_compensation_mm','L1实验Z补偿 / mm（0～70）'),
+                           ('rod_dual_support_raise_mm','双爪支撑后机身升高 / mm（0～5）')])
             labels.extend([('rod_balance_extra_back_mm','额外后移 / mm'),('rod_balance_extra_right_mm','额外右移 / mm'),('rod_right_clearance_mm','右腿开爪前抬高 / mm'),('rod_capture_speed_scale','接入倍率 / 0.1～2')])
         if adjust_l2:
             labels = []  # Preparation uses the existing fixed defaults; only L2 ticks are editable here.
@@ -85,8 +90,12 @@ class CartApp:
             entry = ttk.Entry(fields, textvariable=var, width=13)
             entry.grid(row=row, column=col*2+1, padx=6)
             self.entries.append(entry)
+        if rod_mode and self.config.get('rod_l1_pose_measurement'):
+            pose_button = ttk.Button(fields,text='修改L1接入姿态测量…',command=self.edit_l1_pose)
+            pose_button.grid(row=(len(labels)+1)//2,column=0,columnspan=4,sticky='w',padx=6,pady=4)
+            self.entries.append(pose_button)
         if not adjust_l2:
-            ttk.Label(frame, text=('L2先试抬40 mm再转爪张开；最后连续上抬70 mm并回缩10 mm（接近点不变，终点降低10 mm）。左爪抓稳后：三足着地、L2持杆，分段恢复后腿伸展与机身位置（≤3 mm/s）；每段暂停确认。右腿先离地再转爪张开，接近杆下30 mm后连续上抬并回缩10 mm接入；双爪抓稳后保持。' if rod_mode else f'左臂抬高中ID10张开60°，ID11保持；轮心高于扶手100 mm＋额外抬高量（默认{100+self.config["preopen_raise_mm"]:g} mm）→ 下抓到位后ID10闭合。几何接入不等于已夹紧或能够承重。'),
+            ttk.Label(frame, text=('L2闭爪离地并连续抬臂，在较高位置转向机身+Z，随上抬逐渐张爪，到接近点时各开60°；之后随抬臂/支撑调整同步补偿轮爪转角，保持开口朝+Z（L2已按初始化开口朝−Z修正零位）；最后连续上抬40 mm并回缩10 mm（接近点提高30 mm，最终高度不变）。左爪抓稳后：三足着地、L2持杆，低速移至左后偏置并保留下蹲，完成后确认。右腿连续离地、转向朝上并张爪，到接近点时各开60°，确认后再上抬30 mm并回缩10 mm接入；双爪抓稳确认后，后轮接地点保持，机身低速回中并小幅升高，双前爪协调持杆，到位保持。' if rod_mode else f'左臂抬高中ID10张开60°，ID11保持；轮心高于扶手100 mm＋额外抬高量（默认{100+self.config["preopen_raise_mm"]:g} mm）→ 下抓到位后ID10闭合。几何接入不等于已夹紧或能够承重。'),
                       wraplength=850).pack(anchor='w')
         ttk.Label(frame, text='人工确认前请检查前爪接触、机身支撑和运动空间；程序没有接触力或稳定性反馈。',
                   wraplength=850).pack(anchor='w', pady=(2, 10))
@@ -212,6 +221,60 @@ class CartApp:
                              tags=('large_error',) if abs(j['error_tick']) > CART_POSITION_TOLERANCE_TICKS else ())
         self.joint_status.set(f'最近回读时间 {timestamp:.2f}s（单调时钟）；误差=目标−实测；向下滚动查看后腿，超过{CART_POSITION_TOLERANCE_TICKS} tick标红')
 
+    def refresh_pose_summary(self):
+        pose = rod_l1_pose_reference(self.config)
+        if pose is None:
+            self.pose_summary.set('L1姿态参考未启用。')
+            return
+        measured = self.config['rod_l1_pose_measurement']
+        self.pose_summary.set(f'L1姿态参考：前{measured["front_connection_height_mm"]:g} / 后{measured["rear_connection_height_mm"]:g} mm，'
+                              f'前倾{pose["pitch_deg"]:.2f}°，原点高度暂按{pose["origin_height_mm"]:g} mm；非实时测量。')
+
+    def set_l1_pose_measurement(self, values):
+        if self.controller and self.controller.thread and self.controller.thread.is_alive():
+            raise ValueError('任务运行或保持期间不能改姿态参考；请结束当前会话后修改。')
+        measured = dict(self.config['rod_l1_pose_measurement'])
+        for key in ('front_connection_height_mm','rear_connection_height_mm','connection_span_mm'):
+            measured[key] = float(values[key])
+        candidate = dict(self.config,rod_l1_pose_measurement=measured)
+        rod_l1_pose_reference(candidate)
+        # Updating a measurement does not bypass the independent reach/IK checks.
+        self.config = candidate
+        self.refresh_pose_summary()
+
+    def edit_l1_pose(self):
+        if self.controller and self.controller.thread and self.controller.thread.is_alive():
+            return
+        dialog = tk.Toplevel(self.root)
+        dialog.title('L1抬臂/接入阶段的姿态测量')
+        dialog.transient(self.root)
+        panel = ttk.Frame(dialog,padding=16)
+        panel.pack(fill='both',expand=True)
+        ttk.Label(panel,text='填写L1抬臂/接入时的参考测量，不是初始化高度。\n程序不会自动检测托架或机身姿态；不要为了通过预检填写虚拟高度。',
+                  wraplength=540).grid(row=0,column=0,columnspan=2,sticky='w',pady=(0,10))
+        values = {}
+        labels = (('front_connection_height_mm','前腿J1连接机身处离地 / mm'),
+                  ('rear_connection_height_mm','后腿J1连接机身处离地 / mm'),
+                  ('connection_span_mm','上述两个测量处前后距离 / mm'))
+        for row,(key,label) in enumerate(labels,1):
+            ttk.Label(panel,text=label).grid(row=row,column=0,sticky='w',pady=5)
+            values[key] = tk.StringVar(value=str(self.config['rod_l1_pose_measurement'][key]))
+            ttk.Entry(panel,textvariable=values[key],width=14).grid(row=row,column=1,padx=10)
+        ttk.Label(panel,text='高度中点暂作机身原点高度参考；测量处间距不替代J1轴心距。\n仅应用到当前窗口的新会话；初始化时仍会检查是否可达。',
+                  wraplength=540).grid(row=4,column=0,columnspan=2,sticky='w',pady=10)
+        def apply():
+            try:
+                self.set_l1_pose_measurement({key:var.get() for key,var in values.items()})
+            except (ValueError,TypeError) as exc:
+                messagebox.showerror('测量参数错误',str(exc),parent=dialog)
+                return
+            dialog.destroy()
+        buttons = ttk.Frame(panel)
+        buttons.grid(row=5,column=0,columnspan=2,sticky='e')
+        ttk.Button(buttons,text='应用测量值',command=apply).pack(side='left',padx=5)
+        ttk.Button(buttons,text='取消',command=dialog.destroy).pack(side='left')
+        dialog.grab_set()
+
     def initialize(self):
         try:
             c = dict(self.config)
@@ -284,6 +347,8 @@ class CartApp:
                     self.append(e['text'])
                     self.set_encoder_enabled(e['ready'] and not self.controller.stop.is_set() and not self.closing)
                 elif kind == 'plan':
+                    if e.get('l1_plan_blocked_reason'):
+                        self.append('L2流程保留；L1及后续暂不可执行：'+e['l1_plan_blocked_reason'])
                     for n, stage in enumerate(e['stages'], 1):
                         self.append(f'{n}. {stage["name"]}：计划{stage["seconds"]:.1f}s'
                                     +('；完成后人工确认' if stage['gate'] else ''))

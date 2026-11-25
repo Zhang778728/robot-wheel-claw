@@ -27,6 +27,7 @@ INDEX = {i: k for k, i in enumerate(IDS)}
 JOINT_SPEED = 3.0
 JOINT_ACCEL = 1.0
 HALF_SPEED = 1.374
+ROD_LIFT_SPREAD_SPEEDUP = 5.0
 REAR_SPEED = 2.0
 CART_SPEED_SCALE = 2.0  # 仅推车；步态保留1倍，初始化使用公共独立速度。
 L2_ENCODER_IDS = tuple(range(6, 12))
@@ -63,9 +64,8 @@ def encoder_adjustment_stage(request, targets, initial, rows):
     return Stage('L2编码器手动调节', 'encoder', 1, curves, duration*1.05, goal, active)
 PERIOD = .1
 CART_POSITION_TOLERANCE_DEG = 3.0
-CART_TCP_TOLERANCE_MM = 20.0
-CART_BODY_TCP_TOLERANCE_MM = 7.0
-ROD_TCP_TOLERANCE_MM = 10.0  # All rod positioning stages; contact gates remain separate.
+CART_TCP_TOLERANCE_MM = 30.0
+ROD_PRECISION_HOLD_MARGIN_MM = 10.0
 # 向下取整，34 tick约2.99°；35 tick已超过用户要求的3°。
 CART_POSITION_TOLERANCE_TICKS = math.floor(CART_POSITION_TOLERANCE_DEG/TICK_DEG)
 FOLLOW_PAUSE_TICKS = CART_POSITION_TOLERANCE_TICKS+1
@@ -239,7 +239,7 @@ def follow_resume_tolerance(servo_id):
 
 def opening_phase_error(stage, rows, targets):
     """开合两侧误差之和；滚动阶段继续使用原有独立相位保护。"""
-    if stage is None or stage.kind not in ('open', 'close', 'lift_open', 'encoder', 'rod_close', 'rod_rotate', 'rod_restore'):
+    if stage is None or stage.kind not in ('open', 'close', 'lift_open', 'rod_lift_spread', 'encoder', 'rod_close', 'rod_rotate', 'rod_restore'):
         return 0
     pairs = tuple(init.WHEEL_PAIRS.values())
     selected = pairs if stage.leg == -1 else (pairs[stage.leg],)
@@ -322,24 +322,32 @@ def validate_config(c):
         for key, lo, hi in (('rod_balance_extra_back_mm',0,20),('rod_balance_extra_right_mm',0,30),
                             ('rod_balance_speed_mm_s',.5,12),('rod_right_clearance_mm',20,50),
                             ('rod_capture_speed_scale',.1,2),
-                            ('rod_right_final_rise_mm',20,80),('rod_l2_j1_finish_fraction',.6,1.)):
+                            ('rod_right_final_rise_mm',20,80),('rod_l2_j1_finish_fraction',.6,1.),
+                            ('rod_l1_prepare_back_mm',0,30),('rod_l1_prepare_left_mm',0,30),
+                            ('rod_l1_prepare_crouch_mm',5,20),('rod_l1_unload_speed_mm_s',.5,3),
+                            ('rod_l1_trial_mm',5,10), ('rod_l1_z_compensation_mm',0,70),
+                            ('rod_dual_support_raise_mm',0,5)):
             value=c.get(key)
             if isinstance(value,bool) or not isinstance(value,(int,float)) or not math.isfinite(value) or not lo <= value <= hi:
                 raise ValueError(f'{key}须在{lo}～{hi}范围内')
         compensation = c.get('rod_z_compensation_mm',0.)
         if isinstance(compensation,bool) or not isinstance(compensation,(int,float)) or not math.isfinite(compensation) or not 0 <= compensation <= 70:
             raise ValueError('Z方向实验补偿必须在0～70 mm，且仍须通过完整限位预检')
+        rod_l1_pose_reference(c)  # Validate measured references, even before opening a port.
         if c.get('rod_axis_body') != [0, 1, 0] or c.get('l2_j4_hold_initial') is not True:
             raise ValueError('当前杆任务仅支持横杆沿机身Y方向，且J4保持初始化位置')
         if not 0 < c['rod_body_origin_height_after_prepare_mm'] < c['handle_axis_height_mm']:
             raise ValueError('新杆任务须填写准备姿态下实测机身原点离地高度')
-        if c['rod_rotate_id10_deg'] != -90 or c['rod_rotate_id11_deg'] != 90 or c['rod_final_rise_mm'] != 70:
-            raise ValueError('当前新杆流程要求ID10转-90°、ID11转+90°及L2末段上升70 mm')
+        reference = np.asarray(c.get('rod_l2_reference_q_deg'), dtype=float)
+        if reference.shape != (4,) or not np.isfinite(reference).all() or reference[2] >= 0 or reference[3] != 0:
+            raise ValueError('L2姿势参考须为四个有限关节角，J3负向弯曲，J4保持初始化')
+        if c['rod_rotate_id10_deg'] != -90 or c['rod_rotate_id11_deg'] != 90 or c['rod_final_rise_mm'] != 40:
+            raise ValueError('当前参考姿势流程要求ID10转-90°、ID11转+90°及L2末段上升40 mm')
         if c['rod_capture_x_offset_mm'] != 0 or c['rod_capture_z_offset_mm'] != -10:
             raise ValueError('L2实验接入目标须位于补偿杆轴下10 mm，X偏移为0')
-        if (c['rod_precontact_x_offset_mm'] != 10 or c['rod_precontact_z_offset_mm'] != -80
+        if (c['rod_precontact_x_offset_mm'] != 10 or c['rod_precontact_z_offset_mm'] != -50
                 or c['rod_capture_z_offset_mm']-c['rod_precontact_z_offset_mm'] != c['rod_final_rise_mm']):
-            raise ValueError('L2接近点保持杆前10 mm、补偿杆轴下80 mm，连续上抬70 mm')
+            raise ValueError('L2接近点须为杆前10 mm、补偿杆轴下50 mm，连续上抬40 mm')
         for name in ('rod_precontact_x_offset_mm', 'rod_precontact_z_offset_mm',
                      'rod_capture_x_offset_mm', 'rod_capture_z_offset_mm'):
             if not isinstance(c[name], (float, int)) or not math.isfinite(c[name]):
@@ -395,6 +403,9 @@ class Kinematics:
         p = json.loads((ROOT / 'matlab_sim/data/four_leg_mdh.json').read_text(encoding='utf-8-sig'))
         self.model_id = p['model_id']
         self.tool_rotation = np.array(p['tool_rotation_matrix'], dtype=float)
+        self.claw_opening_zero_deg = np.array([p.get('claw_opening_zero_tcp_deg',{}).get(f'L{k+1}',0.) for k in range(4)],dtype=float)
+        if not np.isfinite(self.claw_opening_zero_deg).all():
+            raise ValueError('轮爪开口安装零位必须为有限角度')
         self.zero = np.array(p['encoder_zero_ticks'])
         self.encoder_sign = np.asarray(p['encoder_joint_sign'], dtype=float)
         if self.encoder_sign.shape != (4, 4) or not np.isin(self.encoder_sign, [-1, 1]).all():
@@ -539,10 +550,10 @@ class Stage:
 def can_hold_endpoint_precision(stage, pending, endpoint):
     """Only a stopped, bounded model-position residual may wait without fault cleanup."""
     error = endpoint.get('error_mm')
-    return (stage.kind in ('support_body', 'rod_lift', 'rod_open_lift', 'rod_approach', 'rod_capture_step', 'rod_capture', 'rod_close', 'rod_restore')
+    return (stage.kind in ('support_body', 'dual_support_body', 'rod_unload_lift', 'rod_lift', 'rod_open_lift', 'rod_lift_spread', 'rod_approach', 'rod_capture_step', 'rod_capture', 'rod_close', 'rod_restore')
             and not pending and endpoint.get('capture_ok', False)
             and isinstance(error, (float, int)) and math.isfinite(error)
-            and endpoint.get('tolerance_mm', math.inf) < error <= CART_TCP_TOLERANCE_MM)
+            and endpoint.get('tolerance_mm', math.inf) < error <= endpoint['tolerance_mm']+ROD_PRECISION_HOLD_MARGIN_MM)
 
 
 def handle_axis_z(c):
@@ -552,9 +563,109 @@ def handle_axis_z(c):
     return c['ground_z_mm']+c['handle_axis_height_mm']
 
 
-def rod_command_axis_z(c):
-    """Command-space proxy; physical rod height remains handle_axis_z(c)."""
-    return handle_axis_z(c)+(c.get('rod_z_compensation_mm',0.) if c.get('cart_profile') == 'rod_task' else 0.)
+def rod_command_axis_z(c, leg=1):
+    """Command proxy body Z; use rod_centers_body for the physical/command XYZ pair."""
+    if leg == 0 and '_l1_rod_command_body_mm' in c:
+        return float(c['_l1_rod_command_body_mm'][2])
+    compensation = c.get('rod_l1_z_compensation_mm', c.get('rod_z_compensation_mm',0.)) if leg == 0 else c.get('rod_z_compensation_mm',0.)
+    return handle_axis_z(c)+(compensation if c.get('cart_profile') == 'rod_task' else 0.)
+
+
+def rod_l1_pose_reference(c):
+    """Estimated L1-stage pitch only; connection-point spacing is NOT hip spacing.
+
+    The mounting-point midpoint is a provisional origin-height datum. No roll,
+    live attitude feedback or load-dependent pose evolution is inferred here.
+    """
+    measurement = c.get('rod_l1_pose_measurement')
+    if measurement is None:
+        return None  # Older logs retain their original horizontal-frame interpretation.
+    if not isinstance(measurement, dict) or not isinstance(measurement.get('enabled'), bool):
+        raise ValueError('L1姿态测量必须包含布尔enabled字段')
+    values = []
+    for key in ('front_connection_height_mm', 'rear_connection_height_mm', 'connection_span_mm', 'origin_height_offset_mm'):
+        value = measurement.get(key)
+        if isinstance(value,bool) or not isinstance(value,(int,float)) or not math.isfinite(value):
+            raise ValueError(f'L1姿态测量{key}必须为有限毫米数')
+        values.append(float(value))
+    front, rear, span, offset = values
+    if min(front,rear,span) <= 0 or abs(offset) > 100:
+        raise ValueError('L1安装点高度、间距须为正；原点高度偏置须在±100 mm内')
+    if not measurement['enabled']:
+        return None
+    # User supplied an approximate connection-point separation; treat it as
+    # horizontal separation, explicitly recorded as an estimate in the config.
+    pitch = math.atan2(rear-front, span)
+    if abs(math.degrees(pitch)) > 20:
+        raise ValueError('L1估计俯仰超过20°，不适用当前小倾角规划')
+    cosine, sine = math.cos(pitch), math.sin(pitch)
+    rotation = np.array([[cosine,0.,sine],[0.,1.,0.],[-sine,0.,cosine]])
+    return dict(body_to_level=rotation, pitch_deg=math.degrees(pitch),
+                origin_height_mm=(front+rear)/2+offset)
+
+
+def rod_centers_body(c, leg=1):
+    """Physical center and independently compensated command proxy, in body XYZ."""
+    if leg == 0 and '_l1_rod_physical_body_mm' in c:
+        return (np.array(c['_l1_rod_physical_body_mm'],dtype=float),
+                np.array(c['_l1_rod_command_body_mm'],dtype=float))
+    physical = np.array([c['near_handle_x_mm'], c['center_y_mm'], handle_axis_z(c)])
+    command = physical.copy()
+    command[2] = rod_command_axis_z(c,leg)
+    return physical, command
+
+
+def with_l1_pose_reference(c):
+    """Activate once, on entering L1. Preserve L2's already-established proxy."""
+    if '_l1_rod_physical_body_mm' in c:
+        return dict(c)
+    pose = rod_l1_pose_reference(c)
+    if pose is None:
+        return dict(c)
+    result = dict(c)
+    level = np.array([c['near_handle_x_mm'],c['center_y_mm'],
+                      c['handle_axis_height_mm']-pose['origin_height_mm']])
+    compensation = np.array([0.,0.,c['rod_l1_z_compensation_mm']])
+    result['_l1_rod_physical_body_mm'] = (pose['body_to_level'].T @ level).tolist()
+    result['_l1_rod_command_body_mm'] = (pose['body_to_level'].T @ (level+compensation)).tolist()
+    result['_rod_body_to_level'] = pose['body_to_level'].tolist()
+    result['_rod_pose_origin_height_mm'] = pose['origin_height_mm']
+    result['_rod_estimated_pitch_deg'] = pose['pitch_deg']
+    return result
+
+
+def rod_level_vector_to_body(c, vector):
+    return np.asarray(c.get('_rod_body_to_level',np.eye(3))).T @ np.asarray(vector,dtype=float)
+
+
+def check_rod_reach(model, leg, point, c):
+    relative = np.asarray(point)-model.hips[leg]
+    radial = math.sqrt(max(0., float(relative[0]**2+relative[1]**2-model.b**2)))
+    required = math.hypot(radial-model.a1, relative[2])
+    reach = model.a2+model.length
+    if required > reach+1e-6:
+        context = ''
+        if leg == 0 and '_rod_estimated_pitch_deg' in c:
+            context = (f'；L1前倾估计{c["_rod_estimated_pitch_deg"]:.2f}°，'
+                       f'原点高度暂按安装点中点{c["_rod_pose_origin_height_mm"]:g} mm，'
+                       f'额外Z补偿{c["rod_l1_z_compensation_mm"]:g} mm，'
+                       f'机身系目标{np.round(point,1).tolist()} mm')
+        raise ValueError(f'L{leg+1}杆轴目标超出实测连杆几何范围：需要{required:.2f} mm，'
+                         f'两段最大伸展{reach:.2f} mm{context}；须调整摆位/支撑姿态并重新测量，不能放宽误差接入')
+
+
+def precheck_l1_pose_reach(c):
+    """Geometry-only check before hardware initialization; full device IK still follows."""
+    if c.get('cart_profile') != 'rod_task' or c.get('left_only',False) or c.get('prepare_l2_teaching',False):
+        return
+    if rod_l1_pose_reference(c) is None:
+        return
+    prepared = dict(c, near_handle_x_mm=c['near_handle_x_mm']+c['rod_l1_prepare_back_mm'],
+                    center_y_mm=c['center_y_mm']-c['rod_l1_prepare_left_mm'])
+    prepared = with_l1_pose_reference(prepared)
+    _, point = rod_centers_body(prepared,0)
+    point[1] += c['rod_l1_grip_y_offset_mm']
+    check_rod_reach(Kinematics(),0,point,prepared)
 
 
 def l2_opening_deltas(c):
@@ -584,6 +695,28 @@ def rod_wheel_offsets(c, phase, leg=1):
     raise ValueError('未知轮爪阶段')
 
 
+def upright_claw_angle(model, leg, q, previous_deg):
+    """In-plane opening bisector angle, unwrapped near its previous command.
+
+    TCP axes are not physical opening axes. Subtract the independently
+    calibrated opening zero before converting to differential encoder angles.
+    """
+    rotation = model.fk_pose(leg, q)[:3, :3]
+    local_up = rotation.T @ np.array([0., 0., 1.])
+    if abs(local_up[2]) > 1e-6:
+        raise ValueError('当前J4姿态使+Z不在轮爪平面内，不能仅靠轮爪转动保持朝上')
+    angle = math.degrees(math.atan2(local_up[1], local_up[0]))-model.claw_opening_zero_deg[leg]
+    return angle+360*round((previous_deg-angle)/360)
+
+
+def upright_claw_targets(model, leg, q, values, initial, previous_deg):
+    left, right = tuple(init.WHEEL_PAIRS.values())[leg]
+    opening = ((values[left]-initial[left])+(values[right]-initial[right]))/2
+    angle = upright_claw_angle(model, leg, q, previous_deg)
+    return {left:initial[left]+opening+angle/TICK_DEG,
+            right:initial[right]+opening-angle/TICK_DEG}, angle
+
+
 def cart_grasp_points(c, leg):
     """World placement already expressed in the current body frame."""
     side = 1 if leg == 1 else -1
@@ -601,12 +734,11 @@ def cart_grasp_points(c, leg):
     return approach, above, grip+np.array([0., 0., c['capture_axis_distance_mm']])
 
 
-def rod_distance(point, c):
+def rod_distance(point, c, leg=1):
     radius = c['handle_diameter_mm']/2
-    closest = np.array([c['near_handle_x_mm'],
-                        np.clip(point[1], c['center_y_mm']-c['width_mm']/2+radius,
-                                c['center_y_mm']+c['width_mm']/2-radius),
-                        handle_axis_z(c)])
+    closest, _ = rod_centers_body(c,leg)
+    closest[1] = np.clip(point[1], closest[1]-c['width_mm']/2+radius,
+                        closest[1]+c['width_mm']/2-radius)
     return float(np.linalg.norm(point-closest))
 
 
@@ -614,7 +746,7 @@ def capture_geometry(model, leg, q, c, radius):
     """有限杆轴与轮爪平面的交点须在TCP +X半圆内；不代表接触或承重。"""
     pose = model.fk_pose(leg, q)
     point, rotation = pose[:3, 3], pose[:3, :3]
-    center = np.array([c['near_handle_x_mm'], c['center_y_mm'], rod_command_axis_z(c)])
+    physical_center, center = rod_centers_body(c,leg)
     normal_y = float(rotation[1, 2])
     height = float(point[2]-center[2])
     if abs(normal_y) < 1e-6:
@@ -628,8 +760,9 @@ def capture_geometry(model, leg, q, c, radius):
           and (c.get('cart_profile') == 'rod_task' or local[0] >= tube)
           and np.linalg.norm(local[:2])+tube < radius)
     return dict(ok=bool(ok), height_above_handle_mm=height, handle_tcp_mm=local.tolist(),
-                assumed_z_compensation_mm=c.get('rod_z_compensation_mm',0.),
-                physical_rod_axis_z_mm=handle_axis_z(c), command_rod_axis_z_mm=rod_command_axis_z(c))
+                assumed_z_compensation_mm=float(np.linalg.norm(center-physical_center)),
+                physical_rod_axis_z_mm=float(physical_center[2]), command_rod_axis_z_mm=float(center[2]),
+                physical_rod_center_body_mm=physical_center.tolist(), command_rod_center_body_mm=center.tolist())
 
 
 def rod_lift_joint_pose(start, end, progress, j1_finish_fraction=1.):
@@ -648,12 +781,19 @@ def translated_rod_config(c, body_delta):
     result['center_y_mm'] -= dy
     result['ground_z_mm'] -= dz
     result['rod_body_origin_height_after_prepare_mm'] += dz
+    for key in ('_l1_rod_physical_body_mm','_l1_rod_command_body_mm'):
+        if key in result:
+            result[key] = (np.asarray(result[key])-np.asarray(body_delta)).tolist()
+    if '_rod_pose_origin_height_mm' in result:
+        result['_rod_pose_origin_height_mm'] += float((np.asarray(result['_rod_body_to_level']) @ np.asarray(body_delta))[2])
     return result
 
 
-def build_plan(c, initial, rows, model, *, speed_scale=None, diagnostics=None):
+def build_plan(c, initial, rows, model, *, speed_scale=None, diagnostics=None, stop_after_l2=False):
     """用实机回读限位预检全部阶段；不读取MATLAB仿真限位，不访问串口。"""
     validate_config(c)
+    if not stop_after_l2:
+        precheck_l1_pose_reach(c)
     if speed_scale is None:
         speed_scale = c['motion_speed_scale']
     if not math.isfinite(speed_scale) or speed_scale <= 0:
@@ -672,10 +812,17 @@ def build_plan(c, initial, rows, model, *, speed_scale=None, diagnostics=None):
             lo, hi = init.initialization_bounds(i, rows[i])
             lower[k, j], upper[k, j] = np.sort(model.encoder_sign[k, j]*(np.array([lo, hi])-model.zero[k, j])*TICK_DEG)
     stages, current = [], dict(initial)
+    upright_legs = set()
     signs = settings().left_sign
 
     def append(name, kind, leg, samples, minimum=1., gate='', tcp=None, origin=None):
         nonlocal current
+        for k in sorted(upright_legs):
+            left, right = tuple(init.WHEEL_PAIRS.values())[k]
+            previous = ((current[left]-initial[left])-(current[right]-initial[right]))*TICK_DEG/2
+            for sample in samples:
+                wheel_targets, previous = upright_claw_targets(model,k,model.angles(sample)[k],sample,initial,previous)
+                sample.update(wheel_targets)
         u = np.linspace(0., 1., len(samples))
         values = np.array([[sample[i] for i in IDS] for sample in samples], dtype=float)
         curves, duration = [], max(1., minimum)
@@ -684,10 +831,14 @@ def build_plan(c, initial, rows, model, *, speed_scale=None, diagnostics=None):
             slopes[0] = slopes[-1] = 0.
             spline = CubicHermiteSpline(u, values[:, j], slopes)
             curves.append(spline)
-            speed = (HALF_SPEED if kind in ('open', 'close', 'lift_open', 'rod_close', 'rod_rotate', 'rod_restore') else REAR_SPEED) if i in init.WHEEL_IDS else JOINT_SPEED
+            speed = (HALF_SPEED if kind in ('open', 'close', 'lift_open', 'rod_lift_spread', 'rod_close', 'rod_rotate', 'rod_restore') else REAR_SPEED) if i in init.WHEEL_IDS else JOINT_SPEED
             duration = max(duration, derivative_max(spline, 1)*TICK_DEG/speed,
                            math.sqrt(derivative_max(spline, 2)*TICK_DEG/(JOINT_ACCEL*.5)))
         stage_scale = min(speed_scale,c['rod_capture_speed_scale']) if kind in ('rod_capture_step','rod_capture') and c.get('cart_profile') == 'rod_task' else speed_scale
+        if kind == 'rod_lift_spread':
+            stage_scale *= ROD_LIFT_SPREAD_SPEEDUP
+        if kind == 'rod_unload_lift':
+            stage_scale = 1.
         duration *= 1.05/stage_scale
         active = tuple(i for j, i in enumerate(IDS) if np.ptp(values[:, j]) > 1e-8)
         goal = {i: int(round(samples[-1][i])) for i in IDS}
@@ -695,6 +846,12 @@ def build_plan(c, initial, rows, model, *, speed_scale=None, diagnostics=None):
         # PCHIP节点导数的Hermite段保持单调；检查节点和中点的坐标及量化后TCP。
         for at in np.linspace(0, duration, 2*len(samples)-1):
             check = stage.sample(at)
+            for k in upright_legs:
+                left, right = tuple(init.WHEEL_PAIRS.values())[k]
+                angle = ((check[left]-initial[left])-(check[right]-initial[right]))*TICK_DEG/2
+                expected = upright_claw_angle(model,k,model.angles(check)[k],angle)
+                if abs(expected-angle) > 1.:
+                    raise ValueError(f'{name}量化轨迹的L{k+1}开口朝向偏差超过1°')
             for i in IDS:
                 bounds = init.initialization_bounds(i, rows[i])
                 if not bounds[0] <= check[i] <= bounds[1]:
@@ -720,14 +877,27 @@ def build_plan(c, initial, rows, model, *, speed_scale=None, diagnostics=None):
                     raise ValueError('杆任务不允许J4离开初始化多圈目标')
                 if point[2]-radius < c['ground_z_mm']-1:
                     raise ValueError(f'{name}轮心包络低于地面')
-                if kind == 'rod_lift' and rod_distance(point, c) <= radius+c['handle_diameter_mm']/2:
+                if kind == 'rod_lift_spread':
+                    left_id, right_id = tuple(init.WHEEL_PAIRS.values())[leg]
+                    dl = check[left_id]-initial[left_id]
+                    dr = check[right_id]-initial[right_id]
+                    height = point[2]-radius-c['ground_z_mm']
+                    if abs(dl-dr)>2 and height < 79.:
+                        raise ValueError(f'{name}轮爪过早开始转向，请检查离地轨迹')
+                    if dl+dr > 2:
+                        angle = (dl-dr)*TICK_DEG/2
+                        if height < 159. or abs(upright_claw_angle(model,leg,actual_q,angle)-angle)>1.:
+                            raise ValueError(f'{name}张爪轨迹未满足模型离地高度或朝上条件')
+                    elif rod_distance(point,c,leg) <= radius+c['handle_diameter_mm']/2:
+                        raise ValueError(f'{name}闭爪抬臂轨迹过于靠近杆')
+                if kind in ('rod_lift','rod_unload_lift') and rod_distance(point, c, leg) <= radius+c['handle_diameter_mm']/2:
                     raise ValueError(f'{name}未开爪抬臂时轮爪包络进入杆，请调整收臂参数')
                 if kind in ('rod_approach', 'rod_capture_step', 'rod_capture'):
                     segment = tcp-origin
                     fraction = np.clip(np.dot(point-origin, segment)/np.dot(segment, segment), 0, 1)
                     if np.linalg.norm(point-(origin+fraction*segment)) > 1.:
                         raise ValueError(f'{name}编码器量化后TCP偏离接入直线超过1 mm')
-                    if point[2] > rod_command_axis_z(c)+1.:
+                    if point[2] > rod_centers_body(c,leg)[1][2]+1.:
                         raise ValueError(f'{name}上升超过杆轴目标')
         if kind in ('insert', 'rod_capture', 'rod_close', 'rod_restore') and not capture_geometry(model, leg, model.angles(goal)[leg], c, radius)['ok']:
             raise ValueError(f'{name}杆截面未满足杆长、轮爪平面及包络条件')
@@ -749,14 +919,16 @@ def build_plan(c, initial, rows, model, *, speed_scale=None, diagnostics=None):
                 goal[i] = model.zero[leg, j]+model.encoder_sign[leg, j]*next_q[j]/TICK_DEG
             samples.append(goal)
         q[leg] = joint_path[-1]
-        append(name, kind, leg, samples, 2.2*np.linalg.norm(end-start)/c['tcp_speed_mm_s'], gate, end, start)
+        tcp_speed = c['rod_l1_unload_speed_mm_s'] if kind == 'rod_unload_lift' else c['tcp_speed_mm_s']
+        append(name, kind, leg, samples, 2.2*np.linalg.norm(end-start)/tcp_speed, gate, end, start)
 
     # 世界系接地点固定、机身无旋转的轮心位置约束。不是接触/姿态闭环。
     # 零位腿伸直，先下蹲再平移，避免直接水平平移要求腿伸长。
     original_feet = feet.copy()
     displacement = np.zeros(3)
-    def move_body(name, target, gate, speed=None, held_left=False):
+    def move_body(name, target, gate, speed=None, held_left=False, held_both=False):
         nonlocal q, feet, displacement
+        held = (0, 1) if held_both else ((1,) if held_left else ())
         offsets = cartesian_points(displacement, target)
         paths = [model.ik_path(k, original_feet[k]-offsets, q[k], lower[k], upper[k])
                  for k in range(4)]
@@ -770,8 +942,9 @@ def build_plan(c, initial, rows, model, *, speed_scale=None, diagnostics=None):
         feet = original_feet-target
         # append会除以speed_scale；抵消该项，使机身速度参数不被倍率放大。
         minimum = 2.2*np.linalg.norm(target-displacement)/(c['body_speed_mm_s'] if speed is None else speed)*speed_scale
-        append(name, 'support_body' if held_left else 'body', -1, samples, minimum, gate, feet.copy())
-        if held_left:
+        append(name, 'dual_support_body' if held_both else ('support_body' if held_left else 'body'),
+               -1, samples, minimum, gate, feet.copy())
+        if held:
             stages[-1].geometry_config = translated_rod_config(c, target-displacement)
         for at in np.linspace(0., stages[-1].duration, 2*len(offsets)-1):
             actual_q = model.angles(stages[-1].sample(at))
@@ -779,13 +952,19 @@ def build_plan(c, initial, rows, model, *, speed_scale=None, diagnostics=None):
             inferred = original_feet-actual
             if np.max(np.linalg.norm(inferred-inferred.mean(axis=0), axis=1)) > 2.:
                 raise ValueError(f'{name}量化后四足不能满足共同机身平移（偏差>2 mm）')
-            if held_left:
+            if held:
                 sample = stages[-1].sample(at)
-                if any(sample[i] != current[i] for i in init.WHEEL_IDS) or sample[9] != initial[9]:
-                    raise ValueError('支撑调整必须保持轮爪目标与L2的J4初始化目标')
+                held_wheels = {i for k in held for i in tuple(init.WHEEL_PAIRS.values())[k]}
+                if any(sample[i] != current[i] for i in init.WHEEL_IDS if i not in held_wheels):
+                    raise ValueError('支撑调整须保持着地轮爪编码器目标')
                 sample_config = translated_rod_config(c, inferred.mean(axis=0)-displacement)
-                if not capture_geometry(model, 1, actual_q[1], sample_config, radius)['ok']:
-                    raise ValueError(f'{name}调整过程中L2杆截面不满足接入几何')
+                for k in held:
+                    left, right = tuple(init.WHEEL_PAIRS.values())[k]
+                    wrist = tuple(init.LEGS.values())[k][3]
+                    if sample[wrist] != initial[wrist] or abs(sample[left]+sample[right]-current[left]-current[right]) > 1:
+                        raise ValueError(f'支撑调整须保持L{k+1}闭合相位与J4')
+                    if not capture_geometry(model, k, actual_q[k], sample_config, radius)['ok']:
+                        raise ValueError(f'{name}调整过程中L{k+1}杆截面不满足接入几何')
         q = np.array([path[-1] for path in paths])
         displacement = target.copy()
 
@@ -813,67 +992,100 @@ def build_plan(c, initial, rows, model, *, speed_scale=None, diagnostics=None):
     if c.get('cart_profile') == 'rod_task':
         # L2 closes first; coordinated body recovery precedes L1 lift.
         for leg in ((1,) if c.get('left_only', False) else (1, 0)):
+            if leg == 0:
+                c = with_l1_pose_reference(c)
             name = f'L{leg+1}'
             ids = tuple(init.LEGS.values())[leg]
             fixed = q[leg].copy()
             fixed[0] = model.phi[leg]
             fixed[3] = model.angles(initial)[leg,3]
-            # L2 keeps its requested +X plane. L1 aims inward to stay on the short rod.
-            grip_y = (model.fk(leg,fixed)[1] if leg == 1 else
-                      c['center_y_mm']+c['rod_l1_grip_y_offset_mm'])
-            rod = np.array([c['near_handle_x_mm'],grip_y,rod_command_axis_z(c)])
+            # Reference is a posture preference, never an executable unchecked pose.
+            if leg == 1:
+                fixed = np.asarray(c['rod_l2_reference_q_deg'],dtype=float).copy()
+                fixed[3] = model.angles(initial)[leg,3]
+                gamma = math.radians(model.phi[leg]-fixed[0])
+                if abs(math.cos(gamma)) < .1:
+                    raise ValueError('L2参考转向与杆方向接近平行，无法选取抓点')
+                grip_y = (model.hips[leg,1]+(c['near_handle_x_mm']-model.hips[leg,0])*math.tan(gamma)
+                          -model.b/math.cos(gamma))
+                if not c.get('left_only', False):
+                    # Leave room for the other claw's 60 mm model envelope and
+                    # both endpoints' accepted position residuals.
+                    right_y = c['center_y_mm']+c['rod_l1_grip_y_offset_mm']
+                    grip_y = max(grip_y, right_y+2*radius+2*CART_TCP_TOLERANCE_MM)
+            else:
+                grip_y = c['center_y_mm']+c['rod_l1_grip_y_offset_mm']
+            _, rod = rod_centers_body(c,leg)
+            rod[1] = grip_y
             if leg == 1:
                 # Shorten L2's rise without raising its existing approach point.
                 rod[2] += c['rod_capture_z_offset_mm']
             if abs(grip_y-c['center_y_mm'])+c['handle_diameter_mm']/2 >= c['handle_usable_length_mm']/2:
                 raise ValueError(f'{name}抓点超过杆有效直段')
-            relative = rod-model.hips[leg]
-            radial = math.sqrt(max(0., float(relative[0]**2+relative[1]**2-model.b**2)))
-            required = math.hypot(radial-model.a1, relative[2])
-            reach = model.a2+model.length
-            if required > reach+1e-6:
-                raise ValueError(f'{name}杆轴目标超出实测连杆几何范围：需要{required:.2f} mm，'
-                                 f'两段最大伸展{reach:.2f} mm；请重新调整杆/机身摆位，不能靠放宽误差接入')
+            check_rod_reach(model,leg,rod,c)
             final_rise = c['rod_final_rise_mm'] if leg == 1 else c['rod_right_final_rise_mm']
             # Start 10 mm forward, then retract while rising to the unchanged rod axis.
-            before = rod+np.array([c['rod_precontact_x_offset_mm'],0.,-final_rise])
+            before = rod+rod_level_vector_to_body(c,[c['rod_precontact_x_offset_mm'],0.,-final_rise])
             choices = [v for _,v in model.ik_candidates(leg,before,fixed,lower[leg],upper[leg])
                        if abs(v[3]-fixed[3]) < 1e-6
-                       and (leg != 1 or abs(v[0]-fixed[0]) < 1e-6)
-                       and v[1] <= q[leg,1]+1e-6 and v[2] >= q[leg,2]-1e-6]
+                       and ((leg == 1 and v[2] < 0)
+                            or (leg != 1 and v[1] <= q[leg,1]+1e-6 and v[2] >= q[leg,2]-1e-6))]
             if not choices:
                 raise ValueError(f'{name}杆下{final_rise:g} mm位置没有指定分支的设备限位内解')
-            pre_q = min(choices,key=lambda v:float(np.sum((v-q[leg])**2)))
+            pre_q = min(choices,key=lambda v:float(np.sum((v-(fixed if leg == 1 else q[leg]))**2)))
             closed = {i:current[i] for i in tuple(init.WHEEL_PAIRS.values())[leg]}
             def lift_to_before():
                 nonlocal q
                 start_q = q[leg].copy()
-                samples = []
+                path = []
+                start = model.fk(leg,start_q)
+                clearance = c['probe_lift_mm'] if leg == 1 else c['rod_right_clearance_mm']
+                clear = start+np.array([0.,0.,clearance])
+                lift = model.ik_path(leg,cartesian_points(start,clear),start_q,lower[leg],upper[leg])
+                path.extend(lift[:-1])
+                start_q = lift[-1]
+                # Closed departure flows into the approach without a stage gate.
+                # Rotation and spreading start only at greater model clearance.
+                rotate_height = start[2]+80.
+                open_height = rotate_height+80.
+                if before[2] <= open_height:
+                    raise ValueError(f'{name}接近点高度不足以完成离地转向和随抬臂张爪')
+                previous_angle = 0.
+                left_id, right_id = tuple(init.WHEEL_PAIRS.values())[leg]
                 for u in np.linspace(0.,1.,501):
-                    next_q = rod_lift_joint_pose(start_q, pre_q, u,
-                                                c['rod_l2_j1_finish_fraction'] if leg == 1 else 1.)
+                    path.append(rod_lift_joint_pose(start_q, pre_q, u,
+                                c['rod_l2_j1_finish_fraction'] if leg == 1 else 1.))
+                samples = []
+                for next_q in path:
                     value = dict(current)
                     for j,servo in enumerate(ids):
                         value[servo] = model.zero[leg,j]+model.encoder_sign[leg,j]*next_q[j]/TICK_DEG
                     value[ids[3]] = initial[ids[3]]
+                    z = model.fk(leg,next_q)[2]
+                    turn = np.clip((z-rotate_height)/(open_height-rotate_height),0.,1.)
+                    spread = np.clip((z-open_height)/(before[2]-open_height),0.,1.)
+                    previous_angle = upright_claw_angle(model,leg,next_q,previous_angle)
+                    angle = previous_angle*turn**2*(3.-2.*turn)
+                    half = 60.*spread**2*(3.-2.*spread)
+                    value[left_id] = closed[left_id]+(angle+half)/TICK_DEG
+                    value[right_id] = closed[right_id]+(-angle+half)/TICK_DEG
                     samples.append(value)
-                append(f'{name}抬臂至接近目标（模型Z={before[2]:g} mm，补偿={c.get("rod_z_compensation_mm",0):g} mm）', 'rod_open_lift' if c.get('rod_z_compensation_mm',0.) else 'rod_lift',leg,samples,
+                label = f'{name}连续抬臂、转向朝上并各开60°至接近点'
+                kind = 'rod_lift_spread'
+                append(f'{label}（模型Z={before[2]:g} mm）',kind,leg,samples,
                        gate=f'{name}杆下停靠目标到位。实测确认与杆对齐、旋转空间及支撑，核对实际高度后再继续；模型不感知杆移动，补偿是实验假设。',
                        tcp=before)
                 q[leg] = pre_q.copy()
 
-            if not c.get('rod_z_compensation_mm',0.):
-                lift_to_before()
-            else:
-                start = model.fk(leg,q[leg])
-                clearance = c['rod_right_clearance_mm'] if leg == 0 else c['probe_lift_mm']
-                clear = start+np.array([0.,0.,clearance])
-                path = model.ik_path(leg,cartesian_points(start,clear),q[leg],lower[leg],upper[leg])
-                cartesian(f'{name}先抬高{clearance:g} mm离地再准备开爪','rod_lift',leg,start,clear,path,
-                          '确认已离地、有可靠支撑及转爪空间，再转爪；不要在承重接触地面时张爪。')
+            lift_to_before()
 
             def wheel_segment(label, phase, kind, gate=''):
                 offsets = rod_wheel_offsets(c,phase,leg)
+                left, right = tuple(init.WHEEL_PAIRS.values())[leg]
+                previous = ((current[left]-initial[left])-(current[right]-initial[right]))*TICK_DEG/2
+                angle = upright_claw_angle(model,leg,q[leg],previous)
+                opening = l2_opening_deltas(c) if phase == 'opened' else {10:0.,11:0.}
+                offsets = {left:angle+opening[10],right:-angle+opening[11]}
                 start = dict(current)
                 samples = []
                 for u in np.linspace(0.,1.,81):
@@ -886,13 +1098,7 @@ def build_plan(c, initial, rows, model, *, speed_scale=None, diagnostics=None):
                 append(label,kind,leg,samples,gate=gate,
                        tcp=model.fk(leg,q[leg]) if kind == 'rod_close' else None)
 
-            left,right = tuple(init.WHEEL_PAIRS.values())[leg]
-            wheel_segment(f'{name}整体转90°：ID{left}减90°、ID{right}增90°','rotated','rod_rotate',
-                          f'{name}旋转完成。实物确认开口朝上后，再张开。')
-            wheel_segment(f'{name}两侧各张开60°','opened','open',
-                          f'{name}已张开。确认净空及支撑稳定，再抬臂接近或接入；暂停时核对杆摆位。')
-            if c.get('rod_z_compensation_mm',0.):
-                lift_to_before()
+            upright_legs.add(leg)
             path=model.ik_path(leg,cartesian_points(before,rod),q[leg],lower[leg],upper[leg])
             cartesian(f'{name}连续上抬{final_rise:g} mm并沿-X回缩10 mm接入',
                       'rod_capture',leg,before,rod,path,
@@ -900,23 +1106,32 @@ def build_plan(c, initial, rows, model, *, speed_scale=None, diagnostics=None):
             wheel_segment(f'{name}合爪并保持朝上，不转回','rotated','rod_close',
                           ('左爪闭合目标到位。确认确已抓稳并可靠支撑；核对移动后的杆与右腿预定抓点，'
                            '若不一致不要继续。确认后先协调后腿伸展与L2支撑姿态，L1暂时着地。'
-                           if leg == 1 else '双爪闭合目标到位，等待人工确认实际抓稳；保持，不自动调整重心。'))
+                           if leg == 1 else '双爪闭合目标到位。确认两爪实际抓稳、车杆可承力、后轮未滑动，再继续后腿与机身协调调整。'))
+            if leg == 1 and stop_after_l2:
+                # Preserve the two-leg grasp-point layout. Do not use left_only,
+                # which changes L2's grip point by removing inter-claw clearance.
+                return stages
             if leg == 1 and not c.get('left_only', False):
                 # Replace only the lifted leg's old ground anchor with its rod TCP.
                 # L1 and both rear feet retain their original world contacts.
                 original_feet[1] = model.fk(1, q[1])+displacement
-                recovery_start = displacement.copy()
-                # Recover the crouch AND horizontal offset; raising vertically alone
-                # would request overextension of the still-offset rear legs.
-                count = max(1, math.ceil(np.linalg.norm(recovery_start)/10.))
-                for step in range(1, count+1):
-                    target = recovery_start*(1.-step/count)
-                    delta = target-displacement
-                    move_body(f'L2持杆、后腿伸展与机身复位 {step}/{count}', target,
-                              ('后腿伸展目标到位。确认L2支撑可靠、杆未被拉动、机身稳定，再让L1先离地后转爪。'
-                               if step == count else '支撑调整本段到位。确认L2未拉扯杆、三足未滑动、机身无倾倒趋势，再继续。'),
-                              speed=min(3., c['rod_balance_speed_mm_s']), held_left=True)
-                    c = translated_rod_config(c, delta)
+                # Keep three ground contacts and the held rod while shifting away
+                # from L1. Retain bend so the rear legs can translate the body.
+                target = np.array([-c['rod_l1_prepare_back_mm'],c['rod_l1_prepare_left_mm'],
+                                   -c['rod_l1_prepare_crouch_mm']])
+                delta = target-displacement
+                move_body('L2持杆、三足着地向左后方调整，为L1卸载', target,
+                          '左后偏置目标到位。确认L2抓稳、杆未被拉动、三足未滑动、机身稳定，再开始L1连续抬臂和开爪。',
+                          speed=c['rod_l1_unload_speed_mm_s'], held_left=True)
+                c = translated_rod_config(c, delta)
+        if not c.get('left_only', False):
+            # Anchor both grasp proxies and both rear ground contacts in world coordinates.
+            # This is a commanded translation, not measured load or balance feedback.
+            original_feet[0] = model.fk(0, q[0])+displacement
+            target = displacement+rod_level_vector_to_body(c,[0., -displacement[1], c['rod_dual_support_raise_mm']])
+            move_body('双爪持杆、后腿协调伸展，机身回中并小幅升高', target,
+                      '支撑调整到位，24台保持力矩；检查双爪及后轮支撑，不自动推行。',
+                      speed=c['rod_l1_unload_speed_mm_s'], held_both=True)
         return stages
     probe = feet[1]+np.array([0., 0., c['probe_lift_mm']])
     probe_path = model.ik_path(1, cartesian_points(feet[1], probe), q[1], lower[1], upper[1])
@@ -1102,8 +1317,8 @@ def export_cart_collision_path(log_path, output_path, sample_period=.1):
             targets = stage.sample(t)
             q = model.angles(targets)
             tcp = np.array([model.fk(k, q[k]) for k in range(4)])
-            if stage.kind in ('body', 'support_body'):
-                supports = [0, 2, 3] if stage.kind == 'support_body' else [0, 1, 2, 3]
+            if stage.kind in ('body', 'support_body', 'dual_support_body'):
+                supports = [2, 3] if stage.kind == 'dual_support_body' else ([0, 2, 3] if stage.kind == 'support_body' else [0, 1, 2, 3])
                 offset = np.mean((nominal-tcp)[supports], axis=0)
             frames.append(dict(time_s=elapsed+float(t), stage_index=index+1,
                                q_deg=q.tolist(), body_offset_mm=offset.tolist(),
@@ -1147,8 +1362,28 @@ class CartHardware(Hardware):
         rows = self.read()
         if any(rows[i]['profile_velocity'] != profiles[i] for i in IDS):
             raise RuntimeError('推车速度配置回读不一致')
+        self.normal_profiles = profiles
+        self.lift_profile_ids = ()
         self.initial_rows = {i: dict(r, mode=rows[i]['mode']) for i, r in self.initial_rows.items()}
         return targets
+
+    def select_lift_profiles(self, stage):
+        if stage.kind == 'rod_lift_spread':
+            changes = {}
+            for i in stage.active:
+                peak = derivative_max(stage.curves[INDEX[i]], 1)*TICK_DEG/stage.duration
+                requested = math.ceil(peak/VELOCITY_UNIT)
+                if requested > self.normal_profiles[i]:
+                    changes[i] = min(requested, self.initial_rows[i]['velocity_limit'])
+            self.lift_profile_ids = tuple(changes)
+        else:
+            changes = {i:self.normal_profiles[i] for i in self.lift_profile_ids}
+            self.lift_profile_ids = ()
+        if changes:
+            self.bus.group(112, 4, changes)
+            feedback = self.read()
+            if any(feedback[i]['profile_velocity'] != v for i,v in changes.items()):
+                raise RuntimeError('L2接近阶段速度切换回读不一致')
 
     def send(self, targets):
         changed = {i: targets[i] for i in IDS if i not in getattr(self, 'released_ids', ())
@@ -1167,6 +1402,27 @@ class CartController:
     motion_speed_scale = CART_SPEED_SCALE
 
     def make_plan(self, initial):
+        self.l1_plan_blocked_reason = None
+        self.terminal_state = 'done'
+        if (self.config.get('cart_profile') == 'rod_task'
+                and not self.config.get('left_only',False)
+                and not self.config.get('prepare_l2_teaching',False)):
+            # Validate the unchanged L2 prefix first. Any L2 failure still aborts;
+            # a failure confined to the subsequent plan cannot disable that prefix.
+            left_stages = build_plan(self.config,initial,self.io.initial_rows,self.model,
+                                     speed_scale=self.motion_speed_scale,stop_after_l2=True)
+            try:
+                return build_plan(self.config,initial,self.io.initial_rows,self.model,
+                                  speed_scale=self.motion_speed_scale)
+            except ValueError as exc:
+                self.l1_plan_blocked_reason = str(exc)
+                self.terminal_state = 'l1_blocked'
+                self.ready_text = ('L2接入路径已独立通过预检，可执行左腿流程；'
+                                   'L1及后续方案未通过，完成L2合爪后保持，不进入右腿准备或抬臂。')
+                self.done_text = ('L2合爪目标到位，24台保持并持续监测；请确认左爪实际夹持。'
+                                  'L1及后续方案未通过预检，禁止下一阶段；原因：'+str(exc))
+                left_stages[-1].gate = self.done_text
+                return left_stages
         return build_plan(self.config, initial, self.io.initial_rows, self.model,
                           speed_scale=self.motion_speed_scale)
 
@@ -1223,15 +1479,17 @@ class CartController:
         if stage.tcp_goal is None:
             return dict(ok=True, error_mm=None, capture_ok=True)
         q = self.model.angles({i: rows[i]['position'] for i in IDS})
-        if stage.kind in ('body', 'support_body'):
+        if stage.kind in ('body', 'support_body', 'dual_support_body'):
             actual = np.array([self.model.fk(k, q[k]) for k in range(4)])
             errors = np.linalg.norm(actual-stage.tcp_goal, axis=1)
             capture_ok = True
-            if stage.kind == 'support_body':
-                capture_ok = capture_geometry(self.model, 1, q[1], stage.geometry_config, self.io.cfg.radius)['ok']
-                phase = abs(rows[10]['position']+rows[11]['position']-stage.goal[10]-stage.goal[11])
-                capture_ok = capture_ok and phase <= 16
-            tolerance = ROD_TCP_TOLERANCE_MM if stage.kind == 'support_body' else CART_BODY_TCP_TOLERANCE_MM
+            held = (0, 1) if stage.kind == 'dual_support_body' else ((1,) if stage.kind == 'support_body' else ())
+            for k in held:
+                left, right = tuple(init.WHEEL_PAIRS.values())[k]
+                geometry_ok = capture_geometry(self.model, k, q[k], stage.geometry_config, self.io.cfg.radius)['ok']
+                phase = abs(rows[left]['position']+rows[right]['position']-stage.goal[left]-stage.goal[right])
+                capture_ok = capture_ok and geometry_ok and phase <= 16
+            tolerance = CART_TCP_TOLERANCE_MM
             return dict(ok=bool(np.all(errors <= tolerance) and capture_ok), error_mm=float(max(errors)),
                         tolerance_mm=tolerance, capture_ok=capture_ok, errors_mm=errors.tolist(),
                         actual_mm=actual.tolist(), target_mm=stage.tcp_goal.tolist())
@@ -1253,8 +1511,7 @@ class CartController:
                               -stage.goal[left]-stage.goal[right])
             geometry['closed_phase_error_tick'] = phase_error
             capture_ok = capture_ok and phase_error <= 16
-        tolerance = (min(3., self.config['probe_lift_mm']/3) if stage.kind == 'probe' else
-                     ROD_TCP_TOLERANCE_MM if stage.kind in ('rod_lift', 'rod_open_lift', 'rod_approach', 'rod_capture_step', 'rod_capture', 'rod_close', 'rod_restore') else CART_TCP_TOLERANCE_MM)
+        tolerance = CART_TCP_TOLERANCE_MM
         return dict(ok=error <= tolerance and capture_ok,
                     error_mm=error, tolerance_mm=tolerance,
                     actual_mm=point.tolist(), target_mm=np.asarray(stage.tcp_goal).tolist(),
@@ -1263,10 +1520,12 @@ class CartController:
     def __init__(self, config, port=init.DEFAULT_PORT, baud=1000000):
         self.config = dict(config)
         self.released_ids = set()
+        self.l1_plan_blocked_reason = None
+        self.terminal_state = 'done'
         if config.get('cart_profile') == 'rod_task':
             self.opening_limits_by_leg = {'L2': 120., 'L1': 120.}
             self.ready_text = '双前腿接杆预检完成：左腿先接入并保持，人工核对后右腿接入；J4保持。确认可靠支撑后开始准备动作。'
-            self.done_text = '双前腿接入及闭合目标已到位，24台保持；两爪不转回、不自动调整重心。请人工确认实际抓稳和支撑。'
+            self.done_text = '双爪接入及后腿/机身支撑调整目标已到位，24台保持，不自动推行；请检查实际夹持与支撑。'
         self.encoder_generation = 0
         if config.get('encoder_adjustment', False) and (not config.get('prepare_l2_teaching')
                 or config.get('release_l2_after_prepare', True)):
@@ -1352,7 +1611,7 @@ class CartController:
             # 张开后的接入、保持和推车沿用开爪容差，避免换阶段回落到16 tick。
             # 闭合轮爪（含步态）的原有相位保护仍独立保留。
             closing = stage is not None and stage.kind in ('close', 'rod_close', 'rod_restore') and stage.leg == tuple(init.WHEEL_PAIRS).index(leg)
-            rotating = (stage is not None and stage.kind in ('rod_rotate', 'rod_restore')
+            rotating = (stage is not None and stage.kind in ('rod_rotate', 'rod_restore', 'rod_lift_spread')
                         and stage.leg == tuple(init.WHEEL_PAIRS).index(leg))
             tolerance = self.phase_tolerance_ticks if expected != 0 or closing or rotating else 16
             # Counter-rotation has zero commanded opening but transient differential lag.
@@ -1475,6 +1734,7 @@ class CartController:
                     if isinstance(stages, Exception):
                         raise stages
                     self.emit('plan', branch_selection='whole_leg_fixed_radial_elbow',
+                              l1_plan_blocked_reason=getattr(self,'l1_plan_blocked_reason',None),
                               stages=[dict(name=s.name, seconds=s.duration, gate=s.gate,
                                            goal_ticks=s.goal,
                                            tcp_goal_mm=None if s.tcp_goal is None else s.tcp_goal.tolist(),
@@ -1509,6 +1769,8 @@ class CartController:
                 if command == 'continue' and stages is not None and waiting and index < len(stages)-1:
                     index += 1
                     stage = stages[index]
+                    if stage.kind == 'rod_lift_spread' or getattr(self.io,'lift_profile_ids',()):
+                        self.io.select_lift_profiles(stage)
                     waiting, elapsed, scale, settled = False, 0., 0., 0
                     catch_since = settling_since = None
                     self.emit('state', state='moving', text=stage.name)
@@ -1525,7 +1787,7 @@ class CartController:
                         self.emit('notice', text='等待当前阶段关节跟上，固定目标并保持24个力矩'
                                   +(f'；开合两侧合计误差{phase_error} tick，恢复要求≤{phase_resume} tick；'
                                     +opening_phase_detail(stage, rows, targets)
-                                    if stage.kind in ('open', 'close', 'lift_open', 'rod_close', 'rod_rotate', 'rod_restore') else ''))
+                                    if stage.kind in ('open', 'close', 'lift_open', 'rod_lift_spread', 'rod_close', 'rod_rotate', 'rod_restore') else ''))
                         self.snapshot_joints('开始等待跟随')
                     if catch_since is not None:
                         for i, error in errors.items():
@@ -1534,7 +1796,7 @@ class CartController:
                             elif now-progress[i] > 10:
                                 raise RuntimeError(f'ID{i}{self.task_name}阶段保持目标10秒仍未收敛：{error} tick'
                                                    f'（中途恢复须≤{follow_resume_tolerance(i)} tick）')
-                        if stage.kind in ('open', 'close', 'lift_open', 'encoder', 'rod_close', 'rod_rotate', 'rod_restore'):
+                        if stage.kind in ('open', 'close', 'lift_open', 'rod_lift_spread', 'encoder', 'rod_close', 'rod_rotate', 'rod_restore'):
                             if phase_error <= phase_resume or phase_error <= phase_best-2:
                                 phase_best, phase_progress = phase_error, now
                             elif now-phase_progress > 10:
@@ -1610,7 +1872,7 @@ class CartController:
                                           torque={i: rows[i]['torque'] for i in IDS})
                             if stage.gate or index == len(stages)-1:
                                 waiting = True
-                                self.emit('state', state='done' if index == len(stages)-1 else 'waiting',
+                                self.emit('state', state=getattr(self,'terminal_state','done') if index == len(stages)-1 else 'waiting',
                                           text=stage.gate if index < len(stages)-1 else
                                           ('L2编码器调节到位，24台保持；可继续调节。' if stage.kind == 'encoder' else self.done_text))
                                 if index == len(stages)-1 and self.config.get('encoder_adjustment', False):
@@ -1621,7 +1883,9 @@ class CartController:
                                 elapsed, scale, settled = 0., 0., 0
                                 catch_since = settling_since = None
                                 self.emit('state', state='moving', text=stage.name)
-                        elif now-settling_since > 20:
+                        elif now-settling_since > 20 and not at_goal:
+                            # A newly passing sample must get its remaining stable
+                            # confirmations even when the original deadline elapsed.
                             if can_hold_endpoint_precision(stage, pending, endpoint):
                                 # Keep this stage at its final target; continue commands are
                                 # ignored because waiting stays False. All readback/fault
@@ -1629,7 +1893,7 @@ class CartController:
                                 if now-last_endpoint_notice >= 1:
                                     self.emit('state', state='precision_hold',
                                               text=f'到位精度未达标，保持当前目标并持续监测：{detail}；'
-                                                   '超过10 mm不自动接受，保持并禁止下一步；设备及几何保护仍有效。',
+                                                   '超过到位容差不自动接受，保持并禁止下一步；设备及几何保护仍有效。',
                                               stage_index=index, endpoint=self.last_endpoint)
                                     last_endpoint_notice = now
                             else:

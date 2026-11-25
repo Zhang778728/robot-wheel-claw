@@ -1333,6 +1333,249 @@ class GuiTests(unittest.TestCase):
             root.destroy()
 
 class RodTaskContractTests(unittest.TestCase):
+    def test_pose_editor_updates_measurement_without_bypassing_precheck(self):
+        import cart_push
+        app = object.__new__(cart_push.CartApp)
+        app.config = cm.cart_defaults('rod_task')
+        original = dict(app.config['rod_l1_pose_measurement'])
+        app.controller = None
+        app.pose_summary = Mock()
+        values = dict(front_connection_height_mm='330',rear_connection_height_mm='390',connection_span_mm='330')
+        app.set_l1_pose_measurement(values)
+        with self.assertRaises(ValueError):
+            cm.precheck_l1_pose_reach(app.config)
+        app.set_l1_pose_measurement(dict(values,front_connection_height_mm='400',rear_connection_height_mm='400'))
+        self.assertEqual(cm.rod_l1_pose_reference(app.config)['pitch_deg'],0.)
+        self.assertEqual(app.config['rod_l1_z_compensation_mm'],70.)
+        self.assertEqual(original,cm.cart_defaults('rod_task')['rod_l1_pose_measurement'])
+        before = app.config
+        with self.assertRaises(ValueError):
+            app.set_l1_pose_measurement(dict(values,front_connection_height_mm='nan'))
+        self.assertIs(app.config,before)
+        app.controller = SimpleNamespace(thread=SimpleNamespace(is_alive=lambda:True))
+        with self.assertRaises(ValueError):
+            app.set_l1_pose_measurement(values)
+        self.assertIs(app.config,before)
+
+    def test_l1_pitch_transforms_both_axes_and_preserves_l2_reference(self):
+        c = dict(cm.cart_defaults('rod_task'),near_handle_x_mm=500.,center_y_mm=-20.)
+        pose = cm.rod_l1_pose_reference(c)
+        self.assertAlmostEqual(pose['pitch_deg'],10.304846468766033)
+        self.assertEqual(pose['origin_height_mm'],360.)
+        # Measured connection spacing must not replace the shared hip-axis spacing.
+        self.assertEqual(cm.Kinematics().hips[0,0]-cm.Kinematics().hips[2,0],378.)
+        corrected = cm.with_l1_pose_reference(c)
+        actual, command = cm.rod_centers_body(corrected,0)
+        self.assertAlmostEqual(cm.rod_command_axis_z(corrected,0),command[2])
+        np.testing.assert_allclose(pose['body_to_level'] @ actual,[500.,-20.,220.],atol=1e-9)
+        np.testing.assert_allclose(pose['body_to_level'] @ command,[500.,-20.,290.],atol=1e-9)
+        self.assertLess(command[0],actual[0])
+        self.assertGreater(command[2],actual[2])
+        np.testing.assert_allclose(cm.rod_centers_body(corrected,1),cm.rod_centers_body(c,1))
+        self.assertNotIn('_l1_rod_physical_body_mm',c)
+        self.assertEqual(cm.with_l1_pose_reference(corrected),corrected)
+        # World rise30/retract10 must be rotated, not applied as body +Z/-X.
+        rise = cm.rod_level_vector_to_body(corrected,[-10.,0.,30.])
+        np.testing.assert_allclose(pose['body_to_level'] @ rise,[-10.,0.,30.],atol=1e-9)
+        shifted = cm.translated_rod_config(corrected,rise)
+        for before,after in zip(cm.rod_centers_body(corrected,0),cm.rod_centers_body(shifted,0)):
+            np.testing.assert_allclose(after+rise,before,atol=1e-9)
+        self.assertAlmostEqual(shifted['_rod_pose_origin_height_mm'],390.)
+
+    def test_current_measured_l1_pose_does_not_block_controller_creation(self):
+        c = cm.cart_defaults('rod_task')
+        controller = cm.CartController(c)
+        self.assertIsNone(controller.io.bus)
+        self.assertIsNone(controller.l1_plan_blocked_reason)
+        with self.assertRaisesRegex(ValueError,'405.56'):
+            cm.precheck_l1_pose_reach(c)
+        # Removing empirical compensation still does not make this placement reachable.
+        with self.assertRaises(ValueError):
+            cm.precheck_l1_pose_reach(dict(c,rod_l1_z_compensation_mm=0.))
+        cm.precheck_l1_pose_reach(dict(c,left_only=True))
+        for key,value in (('connection_span_mm',0),('front_connection_height_mm',float('nan')),
+                          ('rear_connection_height_mm',True),('origin_height_offset_mm',101)):
+            changed=dict(c,rod_l1_pose_measurement=dict(c['rod_l1_pose_measurement'],**{key:value}))
+            with self.assertRaises(ValueError):
+                cm.validate_config(changed)
+
+    def test_capture_geometry_uses_corrected_l1_center(self):
+        c = dict(cm.cart_defaults('rod_task'),near_handle_x_mm=420.,center_y_mm=-20.)
+        c['rod_l1_pose_measurement'] = dict(c['rod_l1_pose_measurement'],front_connection_height_mm=380.,rear_connection_height_mm=400.)
+        corrected = cm.with_l1_pose_reference(c)
+        physical, command = cm.rod_centers_body(corrected,0)
+        point = command+np.array([0.,-90.,0.])
+        model = cm.Kinematics()
+        q = model.ik(0,point,np.array([-34.,-150.,40.,0.]),
+                     np.array([-88.,-193.,-71.,0.]),np.array([92.,8.,89.,0.]))
+        result = cm.capture_geometry(model,0,q,corrected,60.)
+        self.assertTrue(result['ok'])
+        np.testing.assert_allclose(result['command_rod_center_body_mm'],command)
+        np.testing.assert_allclose(result['physical_rod_center_body_mm'],physical)
+        self.assertAlmostEqual(result['assumed_z_compensation_mm'],70.)
+
+    def test_synthetic_tilted_reference_full_plan_keeps_grasp_anchors(self):
+        # Synthetic higher, less tilted body: exercise the reachable code path,
+        # NOT a claim that this posture has been achieved on the robot.
+        c = cm.cart_defaults('rod_task')
+        c['rod_l1_pose_measurement'] = dict(c['rod_l1_pose_measurement'],
+                                         front_connection_height_mm=420.,rear_connection_height_mm=440.)
+        model = cm.Kinematics()
+        initial = dict(init.TARGETS)
+        initial.update(zip(init.WHEEL_IDS,(1509,992,1374,3385,3156,719,302,18)))
+        rows = {i:dict(min=0,max=4095,mode=cm.CART_OPERATING_MODES[i]) for i in init.ALL_IDS}
+        for ids in init.LEGS.values():
+            for i,limits in zip(ids[:3],((1039,3106),(929,3223),(1240,3071))):
+                rows[i].update(min=limits[0],max=limits[1])
+        rows[7]['max'] = 3270
+        plan = cm.build_plan(c,initial,rows,model)
+        self.assertEqual(plan[-1].kind,'dual_support_body')
+        self.assertTrue(plan[-2].gate)
+        self.assertFalse(any(s.kind=='push' for s in plan))
+        self.assertTrue(all('_rod_body_to_level' not in s.geometry_config for s in plan if s.leg==1))
+        capture = next(s for s in plan if s.kind=='rod_capture' and s.leg==0)
+        approach = next(s for s in plan if s.kind=='rod_lift_spread' and s.leg==0)
+        rotation = np.asarray(capture.geometry_config['_rod_body_to_level'])
+        np.testing.assert_allclose(rotation @ (capture.tcp_goal-approach.tcp_goal),[-10.,0.,30.],atol=1e-8)
+        previous = initial
+        for stage in plan:
+            self.assertLessEqual(max(abs(stage.sample(0)[i]-previous[i]) for i in initial),1)
+            previous = stage.goal
+        support = plan[-1]
+        q0 = model.angles(support.sample(0))
+        start = np.array([model.fk(k,q0[k]) for k in range(4)])
+        for time_at in np.linspace(0,support.duration,31):
+            target = support.sample(time_at)
+            q = model.angles(target)
+            delta = start-np.array([model.fk(k,q[k]) for k in range(4)])
+            self.assertLess(np.max(np.linalg.norm(delta-delta.mean(axis=0),axis=1)),2.)
+            for k in (0,1):
+                left,right = tuple(init.WHEEL_PAIRS.values())[k]
+                self.assertLessEqual(abs(target[left]+target[right]-support.goal[left]-support.goal[right]),1)
+        # Body rise is world/level vertical; claws' world proxies remain anchored.
+        np.testing.assert_allclose(rotation @ (start-support.tcp_goal).mean(axis=0),[0.,-20.,5.],atol=.5)
+
+        # An unreachable L1 must preserve the exact L2 prefix of a full plan,
+        # including the two-claw spacing constraint (not the left_only variant).
+        controller = cm.CartController(cm.cart_defaults('rod_task'))
+        controller.io.initial_rows = rows
+        left_plan = controller.make_plan(initial)
+        self.assertEqual(controller.terminal_state,'l1_blocked')
+        self.assertIn('405.56',controller.l1_plan_blocked_reason)
+        self.assertIsNone(controller.io.bus)
+        self.assertEqual((left_plan[-1].kind,left_plan[-1].leg),('rod_close',1))
+        self.assertFalse(any(s.kind in ('support_body','dual_support_body') or s.leg==0 for s in left_plan))
+        self.assertEqual(left_plan[-1].gate,controller.done_text)
+        for left,full in zip(left_plan,plan):
+            self.assertEqual(left.goal,full.goal)
+            self.assertEqual(left.duration,full.duration)
+            for fraction in (0.,.25,.5,.75,1.):
+                self.assertEqual(left.sample(left.duration*fraction),full.sample(full.duration*fraction))
+        good_controller = cm.CartController(c)
+        good_controller.io.initial_rows = rows
+        self.assertEqual(good_controller.make_plan(initial)[-1].kind,'dual_support_body')
+        self.assertEqual(good_controller.terminal_state,'done')
+        self.assertIsNone(good_controller.l1_plan_blocked_reason)
+        # Prefix failures cannot be hidden as a right-leg-only issue.
+        with patch.object(cm,'build_plan',side_effect=ValueError('L2 invalid')) as build:
+            with self.assertRaisesRegex(ValueError,'L2 invalid'):
+                controller.make_plan(initial)
+            self.assertEqual(build.call_count,1)
+        with patch.object(cm,'build_plan',side_effect=[left_plan,RuntimeError('unexpected')]):
+            with self.assertRaisesRegex(RuntimeError,'unexpected'):
+                controller.make_plan(initial)
+
+    def test_front_height_compensation_is_independent_and_translates_with_body(self):
+        c = cm.cart_defaults('rod_task')
+        self.assertEqual(cm.rod_command_axis_z(c, 1), 240.)
+        self.assertEqual(cm.rod_command_axis_z(c, 0), 250.)
+        changed = dict(c, rod_l1_z_compensation_mm=65.)
+        self.assertEqual(cm.rod_command_axis_z(changed, 0), 245.)
+        self.assertEqual(cm.rod_command_axis_z(changed, 1), 240.)
+        shifted = cm.translated_rod_config(c, [0., -20., 5.])
+        for leg in (0, 1):
+            self.assertEqual(cm.rod_command_axis_z(shifted, leg), cm.rod_command_axis_z(c, leg)-5.)
+        for key in ('rod_l1_z_compensation_mm', 'rod_dual_support_raise_mm'):
+            for value in (-1., float('nan'), True, 71.):
+                with self.assertRaises(ValueError):
+                    cm.validate_config(dict(c, **{key:value}))
+
+    def test_dual_support_endpoint_checks_both_grasps_and_closed_phases(self):
+        controller = object.__new__(cm.CartController)
+        controller.model = cm.Kinematics()
+        controller.config = cm.cart_defaults('rod_task')
+        controller.io = SimpleNamespace(cfg=SimpleNamespace(radius=60.))
+        positions = {i:2048 for i in cm.IDS}
+        rows = {i:dict(position=v) for i,v in positions.items()}
+        q = controller.model.angles(positions)
+        tcp = np.array([controller.model.fk(k,q[k]) for k in range(4)])
+        stage = SimpleNamespace(kind='dual_support_body', goal=positions,
+                                geometry_config=controller.config, tcp_goal=tcp)
+        with patch.object(cm, 'capture_geometry', return_value={'ok':True}) as geometry:
+            self.assertTrue(controller.endpoint_status(stage,rows)['ok'])
+            self.assertEqual([call.args[1] for call in geometry.call_args_list], [0,1])
+            for servo in (4,10):
+                rows[servo]['position'] += 17
+                self.assertFalse(controller.endpoint_status(stage,rows)['ok'])
+                rows[servo]['position'] -= 17
+            stage.tcp_goal = tcp+np.array([31.,0.,0.])
+            endpoint = controller.endpoint_status(stage,rows)
+            self.assertFalse(endpoint['ok'])
+            self.assertTrue(cm.can_hold_endpoint_precision(stage,[],endpoint))
+        stage.tcp_goal = tcp
+        for bad_leg in (0,1):
+            with patch.object(cm, 'capture_geometry', side_effect=lambda model,k,*args: {'ok':k != bad_leg}):
+                endpoint = controller.endpoint_status(stage,rows)
+                self.assertFalse(endpoint['ok'])
+                self.assertFalse(endpoint['capture_ok'])
+
+    def test_upright_opening_follows_body_z_and_preserves_opening(self):
+        model=cm.Kinematics()
+        for leg,pair in ((0,(4,5)),(1,(10,11))):
+            initial={pair[0]:1374,pair[1]:-711}
+            previous=-90.
+            for q in (np.zeros(4),np.array([43.57,-82.99,-62.74,0.]),
+                      np.array([43.88,-105.49,-42.29,0.]),np.array([51.99,-93.68,-58.01,360.])):
+                for opening in (0.,120.):
+                    values={i:initial[i]+opening/2/cm.TICK_DEG for i in pair}
+                    targets,angle=cm.upright_claw_targets(model,leg,q,values,initial,previous)
+                    actual=(targets[pair[0]]-initial[pair[0]]-targets[pair[1]]+initial[pair[1]])*cm.TICK_DEG/2
+                    physical_angle=actual+model.claw_opening_zero_deg[leg]
+                    direction=model.fk_pose(leg,q)[:3,:3] @ np.array([np.cos(np.deg2rad(physical_angle)),np.sin(np.deg2rad(physical_angle)),0.])
+                    np.testing.assert_allclose(direction,[0,0,1],atol=1e-10)
+                    self.assertAlmostEqual(sum(targets.values())-sum(initial.values()),opening/cm.TICK_DEG)
+                    self.assertLessEqual(abs(angle-previous),180.)
+                    previous=angle
+            self.assertAlmostEqual(cm.upright_claw_angle(model,leg,np.zeros(4),-90),-90-model.claw_opening_zero_deg[leg])
+        # User-observed L2 initialization: opening is body -Z, not TCP +X.
+        self.assertEqual(model.claw_opening_zero_deg[1],90.)
+        np.testing.assert_allclose(model.fk_pose(1,np.zeros(4))[:3,1],[0,0,-1],atol=1e-12)
+        with self.assertRaises(ValueError):
+            cm.upright_claw_angle(model,1,np.array([34.,-80.,-60.,45.]),0.)
+
+    def test_reference_posture_uses_feasible_negative_elbow_and_keeps_contact(self):
+        c=cm.cart_defaults('rod_task')
+        model=cm.Kinematics()
+        ref=np.asarray(c['rod_l2_reference_q_deg'])
+        lower=np.array([-88.68,-197.4,-71.,-720.])
+        upper=np.array([92.99,8.35,89.912,720.])
+        self.assertLess(ref[2],lower[2])  # Demonstration is NOT a legal command.
+        for point,body_height,x,center_y,contact in (
+                ([510.,90.,190.],400,500,40,False),
+                ([500.,90.,230.],400,500,40,True),
+                ([480.,50.,220.],410,480,0,True)):
+            candidates=[v for _,v in model.ik_candidates(1,np.array(point),ref,lower,upper) if v[2]<0]
+            self.assertTrue(candidates)
+            q=min(candidates,key=lambda v:sum((v-ref)**2))
+            self.assertTrue(np.all(q>=lower) and np.all(q<=upper))
+            np.testing.assert_allclose(model.fk(1,q),point,atol=1e-6)
+            self.assertEqual(q[3],0.)
+            if contact:
+                geometry=dict(c,near_handle_x_mm=x,center_y_mm=center_y,
+                              rod_body_origin_height_after_prepare_mm=body_height)
+                self.assertTrue(cm.capture_geometry(model,1,q,geometry,60.)['ok'])
+        self.assertGreaterEqual(130.-(-50.),2*60+2*cm.CART_TCP_TOLERANCE_MM)
+
     def test_left_j1_settles_early_while_lift_continues(self):
         start=np.array([0.,-20.,30.,0.])
         end=np.array([34.,-190.,80.,0.])
@@ -1387,7 +1630,7 @@ class RodTaskContractTests(unittest.TestCase):
         with patch.object(cm,'capture_geometry',return_value={'ok':True}):
             self.assertTrue(controller.endpoint_status(stage,rows)['ok'])
             original=stage.tcp_goal.copy()
-            for error,accepted,hold in ((8.34,True,False),(10.,True,False),(10.1,False,True),(20.1,False,False)):
+            for error,accepted,hold in ((8.34,True,False),(10.,True,False),(30.,True,False),(30.1,False,True),(40.1,False,False)):
                 stage.tcp_goal=original+np.array([error,0.,0.])
                 endpoint=controller.endpoint_status(stage,rows)
                 self.assertEqual(endpoint['ok'],accepted)
@@ -1400,7 +1643,7 @@ class RodTaskContractTests(unittest.TestCase):
         with patch.object(cm,'capture_geometry',return_value={'ok':False}):
             self.assertFalse(controller.endpoint_status(stage,rows)['ok'])
 
-    def test_rod_tcp_ten_mm_boundary_and_geometry_are_independent(self):
+    def test_cart_tcp_thirty_mm_boundary_and_geometry_are_independent(self):
         controller = object.__new__(cm.CartController)
         controller.model = cm.Kinematics()
         controller.config = cm.cart_defaults('rod_task')
@@ -1409,15 +1652,15 @@ class RodTaskContractTests(unittest.TestCase):
         positions.update({6:2435,7:3056,8:2981,9:2046})
         rows = {i:dict(position=v) for i,v in positions.items()}
         actual = controller.model.fk(1,controller.model.angles(positions)[1])
-        for kind in ('rod_lift','rod_approach','rod_capture','rod_close','rod_restore'):
+        for kind in ('probe','rod_lift_spread','rod_lift','rod_approach','rod_capture','rod_close','rod_restore'):
             stage = SimpleNamespace(kind=kind,leg=1,tcp_goal=None,geometry_config=None,goal=positions)
-            for error,accepted in ((5.2,True),(6.91,True),(10.,True),(10.001,False)):
+            for error,accepted in ((5.2,True),(6.91,True),(10.,True),(11.97,True),(30.,True),(30.001,False)):
                 stage.tcp_goal = actual+np.array([error,0.,0.])
                 with patch.object(cm,'capture_geometry',return_value={'ok':True}):
                     result = controller.endpoint_status(stage,rows)
-                self.assertEqual(result['tolerance_mm'],10.)
+                self.assertEqual(result['tolerance_mm'],30.)
                 self.assertEqual(result['ok'],accepted)
-                self.assertEqual(cm.can_hold_endpoint_precision(stage,[],result),not accepted)
+                self.assertEqual(cm.can_hold_endpoint_precision(stage,[],result),not accepted and kind != "probe")
             if kind in ('rod_capture','rod_close','rod_restore'):
                 stage.tcp_goal = actual.copy()
                 with patch.object(cm,'capture_geometry',return_value={'ok':False}):
@@ -1442,10 +1685,11 @@ class RodTaskContractTests(unittest.TestCase):
         c = cm.cart_defaults('rod_task')
         self.assertFalse(c['left_only'])
         self.assertEqual(c['rod_precontact_x_offset_mm'],10)
-        self.assertEqual(c['rod_final_rise_mm'],70)
-        self.assertEqual(c['rod_capture_z_offset_mm']-c['rod_final_rise_mm'],-80)
+        self.assertEqual(c['rod_final_rise_mm'],40)
+        self.assertEqual(c['rod_capture_z_offset_mm']-c['rod_final_rise_mm'],-50)
         self.assertEqual(cm.rod_command_axis_z(c)+c['rod_capture_z_offset_mm'],230)
-        self.assertGreater(-c['rod_precontact_z_offset_mm'],60+c['handle_diameter_mm']/2)
+        # Claws are already open at this closer approach point.
+        self.assertEqual(c['rod_precontact_z_offset_mm'],-50)
         for leg,pair in ((0,(4,5)),(1,(10,11))):
             self.assertEqual(cm.rod_wheel_offsets(c,'rotated',leg),dict(zip(pair,(-90,90))))
             self.assertEqual(cm.rod_wheel_offsets(c,'opened',leg),dict(zip(pair,(-30,150))))
@@ -1497,7 +1741,8 @@ class RodTaskContractTests(unittest.TestCase):
             self.assertEqual(rod[key], old[key])
         self.assertEqual(rod['body_speed_mm_s'],2*old['body_speed_mm_s'])
         self.assertEqual(rod['motion_speed_scale'],2*old['motion_speed_scale'])
-        controller = cm.CartController(rod)
+        # Preparation-only contract is unaffected by the rejected L1 placement.
+        controller = cm.CartController(dict(rod,left_only=True))
         self.assertEqual(controller.io.initialization_speed,20.)
         self.assertEqual(controller.io.initialization_wheel_speed,10.)
         self.assertEqual(controller.io.initialization_speed_limit,20.)

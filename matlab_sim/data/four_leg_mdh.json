@@ -1,5 +1,7 @@
 {
   "model_id": "four_leg_craig_mdh_measured_2026_11_20",
+  "claw_opening_zero_tcp_deg": {"L1": 90.0, "L2": 90.0},
+  "claw_opening_zero_note": "2026-11-21 user confirmed L2 opening points body -Z at initialization, i.e. TCP +Y. Physical opening angle in TCP XY = motor differential angle +90 deg. L1 uses a provisional +90 deg correction because the user observed forward (+X) at the rotate-to-up gate on 2026-11-25. L1 zero and differential polarity require hardware confirmation; missing entries retain the prior provisional 0-degree assumption. This offset does not rotate TCP or alter FK.",
   "source": "2026-11-20 measured lengths supersede old geometry; see geometry_measurement_note. Prior axis/zero conventions retained: v5 restored on 2026-10-26: original Craig MDH and TCP Y/Z swap. J3 theta=q3-90 deg; encoder q3=(e3-180 deg), encoder signs updated on 2026-10-27: all four J2 (ID1/ID7/ID19/ID13) -1, others retain +1. Experimental J3 offsets and inter-frame rotation withdrawn. L3 rolling polarity correction retained.",
   "convention": "Craig modified DH",
   "length_unit": "mm",
