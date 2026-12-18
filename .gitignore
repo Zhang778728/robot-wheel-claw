@@ -24,3 +24,4 @@ venv/
 !/matlab_sim/data/wheel_claw_calibration.json
 !/matlab_sim/data/four_leg_mdh.json
 !/matlab_sim/data/cart_geometry.json
+!/matlab_sim/data/nut_calibration_template.json
