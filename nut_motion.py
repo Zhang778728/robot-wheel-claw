@@ -1,1025 +1,1361 @@
-"""L2拧螺母实机任务；复用公共初始化、共享运动学及串口回读，不提供仿真入口。"""
-from collections import deque
-from dataclasses import dataclass, asdict, replace, fields
-from datetime import datetime, timezone
+"""L2 竖直螺杆任务。只有 Controller.run 的工作线程接触串口。"""
+from dataclasses import asdict, dataclass, replace
 import json
 import math
-from pathlib import Path
+from pathlib import Path as FilePath
 import queue
 import threading
 import time
 import traceback
 
 import numpy as np
+from scipy.interpolate import PchipInterpolator
 
 import initialize_robot as init
-from cart_motion import Kinematics, AsyncTextLog, CART_DIAGNOSTIC_FIELDS
-from path_motion import Hardware, settings, TICK_DEG, VELOCITY_UNIT
-from nut_safety import (spec, current_a, WholeBodyMonitor, SafetyMachine, SafetyState,
-                        Fault, ExternalMeasurements)
-from nut_calibration import DynamicBaseline, validate_profile, validate_conditions, software_hash
+from cart_motion import (AsyncTextLog, CartCycleGuard, CartHardware, JointRecorder, JOINT_NAMES,
+                         Kinematics, joint_diagnostics)
+from path_motion import TICK_DEG, VELOCITY_UNIT, check_feedback, settings
 
+ROOT = FilePath(__file__).resolve().parent / 'matlab_sim'
+OUTPUT = ROOT / 'output/nut_turn'
+CALIBRATION = ROOT / 'data/nut_calibration.json'
 IDS = init.ALL_IDS
+MODES = {i: 3 if i in init.POSITION_MODE_IDS else 4 for i in IDS}
+SUPPORT = (0, 2, 3)
 PAIR = init.WHEEL_PAIRS['L2']
 WRIST = init.LEGS['L2'][3]
-SUPPORT = (0, 2, 3)
-PERIOD = .05
-CURRENT_UNIT = .00269  # 公共初始化确认轮爪/J4型号1000（XH430-W350）。
-OUTPUT = Path(__file__).resolve().parent / 'matlab_sim/output/nut_turn'
+LEG_IDS = tuple(init.LEGS.values())
+PERIOD = .08
+FAST_PERIOD = .10  # 加快档按两次组读开始时间计时，包含通信耗时。
+FAST_TIMING = 'read_start_100ms_jaw_cruise_v2'
+FREE_JAW_SPEED = 1.25  # 高位空载，每侧 °/s，仍受设备档位限制
+JAW_RAMP = .15         # 加速、减速各占总时间的比例
+JAW_PHASE_LIMIT = init.PHASE_TOLERANCE  # 公共硬保护 16 tick 保持不变
+JAW_WAIT = JAW_PHASE_LIMIT-4
+JAW_RESUME = JAW_WAIT-4
+JAW_READY_SAMPLES = 3
+JAW_WAIT_SECONDS = 6.
+TRAVEL_RAMP = 1./3     # 长行程加速、匀速、减速各占三分之一
+SMOOTH_PEAK = 1.875    # 五次 smooth 的最大导数
+# 软件预检和跟随公差，非机械安全范围。单位 mm、度、tick。
+MIN_MARGIN = 20.
+HIGH = 130.
+NORMAL_LOW = 90.
+GROUND_GAP = 5.  # 低位夹持时以轮半径估计最低点，保留名义地面间隙。
+TRIAL_OFFSET = 50.
+SYNC_ERROR = 1.5
+CURRENT_UNIT_MA = 2.69
+CONTACT_SAMPLES = 3
+JAW_JOG_DEG = 2  # 两半爪的总开度步长
+ARRIVAL_TICKS = 20
+AXIS_LIMIT_MM = 3.5
+AXIS_READY_SAMPLES = 5
+RESUME_SCALE = .5
+TRIM_TRIGGER = 2.
+TRIM_GOAL = 1.5
+TRIM_GAIN = .3
+TRIM_STEP = .5
+TRIM_BUDGET = 3.
+TRIM_MAX_STEPS = 6
+TRIM_SPEED = .5  # 水平补偿指令峰值 mm/s
+SUPPORT_JOINTS = tuple(i for k in SUPPORT for i in LEG_IDS[k][:3])
+CROSS_GRIP = 'cross_opposite_arms_step_v1'
+CURRENT_METHOD = 'travel_contact_hold_v1'
+STEPS = ('抬腿张爪', '下降夹紧', '旋转上升', '松爪复位')
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def height_window(z, top, clearance, radius, measured_offset=None):
+    """返回轴向规划下限、首次点动起点或已标定夹持高度、低位标志。"""
+    low_mode = z+TRIAL_OFFSET < NORMAL_LOW
+    floor = radius+max(GROUND_GAP, clearance)
+    lower = floor if low_mode else max(NORMAL_LOW, floor)
+    if measured_offset is not None:
+        return lower, z+measured_offset, low_mode
+    # 低位时不拿未测偏距直接下探。先在杆顶上方等待观察，再由操作者点动。
+    start = math.ceil(top+radius+clearance) if low_mode else z+TRIAL_OFFSET
+    return lower, start, low_mode
 
 
 @dataclass(frozen=True)
-class NutConfig:
-    body_height_mm: float  # 初始化零位下，机身模型原点的实测离地高度。
-    grip_drop_mm: float  # 夹持中心在轮心正下方的实测距离；径向偏心必须另行消除。
-    # 用户要求先填偏低的试夹初值；未标定夹力，仅作软件检测/中止阈值。
-    # 不写Goal Current或EEPROM，不保证采样间瞬时电流受限，初始化不使用这些值。
-    contact_left_a: float = .08
-    contact_right_a: float = .08
-    max_left_a: float = .20
-    max_right_a: float = .20
-    max_wrist_a: float = .30
-    grip_height_mm: float = 18.
-    swept_down_mm: float = 60.  # 实际开度/全圈姿态的最低包络；默认共享轮半径。
-    lead_mm: float = 4.5
-    angle_deg: float = 360.
-    speed_deg_s: float = 12.
-    opening_deg: float = 80.
-    opening_rotation_deg: float = 0.
-    sync_tolerance_mm: float = .6
-    total_angle_deg: float = 360.  # 总行程上限；angle_deg为每次人工确认的一段。
-    rotation_sign: int = -1  # 旋松时编码器方向，保留项目负向约定。
-    lead_confirmed: bool = False
-    direction_confirmed: bool = False
-    remaining_engagement_mm: float = 0.  # 必须实测，0表示待测。
-    engagement_reserve_mm: float = 1.  # 试验软件余量，非实测螺纹安全界限。
-    trial_mode: bool = True
-    trial_confirmed: bool = False
-    calibration_path: str = ''
-    contact_delta_a: float = .02  # 历史试夹增量，待动态标定。
-    contact_duration_s: float = .5
-    contact_stall_ticks: int = 3
-    single_contact_timeout_s: float = 4.
-    grip_stable_s: float = 1.
-    hold_timeout_s: float = 120.
-    wrist_accel_deg_s2: float = 6.
-    axial_speed_mm_s: float = .15
-    axial_accel_mm_s2: float = .10
-    axial_step_mm: float = .01
-    correction_limit_mm: float = .20
-    correction_timeout_s: float = 3.
+class Setup:
+    x: float
+    y: float
+    z: float
+    top: float
+    clearance: float
+    opening: float
+    heading: float
+    neutral_tick: int
+    cable_min: float
+    cable_max: float
+    claw_trip: float
+    wrist_trip: float
+    pitch: float
+    turns: float
+    speed: float
+    remaining: float
+    clockwise: bool
+    calibrate: bool
+    fast: bool = True
+    auto_trim: bool = True
+
+    @property
+    def rise(self):
+        return self.turns*self.pitch
+
+    @property
+    def rotation(self):
+        return (1 if self.clockwise else -1)*self.turns*360
+
+    def cable(self, tick):
+        angle = (tick-self.neutral_tick)*TICK_DEG
+        require(self.cable_min <= angle <= self.cable_max,
+                f'J4 相对线束零位 {angle:.2f}° 超出允许范围')
+        return angle
 
     def validate(self):
-        for key, value in asdict(self).items():
-            if isinstance(value, (int, float)) and not math.isfinite(value):
-                raise ValueError(f'{key}必须是有限数值')
-        for key in ('lead_confirmed', 'direction_confirmed', 'trial_mode', 'trial_confirmed'):
-            if type(getattr(self, key)) is not bool:
-                raise ValueError(f'{key}必须为布尔值')
-        if not 13 < self.grip_height_mm < 23:
-            raise ValueError('夹持中心应处于翼厚范围13～23 mm内部，默认18 mm')
-        if not 200 <= self.body_height_mm <= 600 or not 0 <= self.grip_drop_mm <= 150:
-            raise ValueError('请核对实测机身原点高度与夹持中心低于轮心的距离')
-        if not 0 < self.swept_down_mm <= 150:
-            raise ValueError('最低包络必须是实测正距离，不能用零值绕过地面检查')
-        if self.grip_height_mm+self.grip_drop_mm < self.swept_down_mm+1:
-            raise ValueError('轮心高度不足以容纳轮爪最低包络和1 mm间隙；请重新测量夹点或抬高夹具')
-        if not 1 <= self.speed_deg_s <= 18 or not .01 <= self.lead_mm <= 20:
-            raise ValueError('腕速1～18°/s，导程0.01～20 mm/rev；范围仅为输入检查')
-        if self.angle_deg not in (5, 10, 30, 90, 180, 360) or not self.angle_deg <= self.total_angle_deg <= 360:
-            raise ValueError('分段角取5/10/30/90/180/360°，总行程不能超过360°')
-        if type(self.rotation_sign) is not int or self.rotation_sign not in (-1, 1):
-            raise ValueError('旋转编码器方向须为±1')
-        if not 10 <= self.opening_deg <= 120 or abs(self.opening_rotation_deg) > 90:
-            raise ValueError('总开度10～120°，开口转角−90～90°')
-        if not .1 <= self.sync_tolerance_mm <= 1:
-            raise ValueError('模型同步误差容差应在0.1～1 mm内；不能代替外部测量')
-        for contact, ceiling in zip(self.contacts, self.ceilings):
-            if not 0 < contact < ceiling:
-                raise ValueError('两爪接触电流须大于0且低于各自中止电流；默认值是待验证的试夹初值')
-        if self.max_wrist_a <= 0:
-            raise ValueError('J4中止电流必须大于0')
-        bounds = dict(contact_delta_a=(.001,.05), contact_duration_s=(.3,2),
-                      contact_stall_ticks=(1,3), single_contact_timeout_s=(.5,4),
-                      grip_stable_s=(1,5), hold_timeout_s=(5,120), wrist_accel_deg_s2=(.1,6),
-                      axial_speed_mm_s=(.001,.225), axial_accel_mm_s2=(.001,.2),
-                      axial_step_mm=(.0001,.01), correction_limit_mm=(0,.2),
-                      correction_timeout_s=(.5,3), remaining_engagement_mm=(0,1000),
-                      engagement_reserve_mm=(.1,10))
-        for name, (lo, hi) in bounds.items():
-            if not lo <= getattr(self, name) <= hi:
-                raise ValueError(f'{name}须在{lo}～{hi}内；来源/单位见参数说明')
-        if self.trial_mode and (max(self.contacts) > .08 or max(self.ceilings) > .20 or self.max_wrist_a > .30):
-            raise ValueError('未标定试夹不能提高历史电流阈值')
-
-    def validate_execution(self):
-        self.validate()
-        if not self.lead_confirmed or not self.direction_confirmed:
-            raise ValueError('实测导程和空载旋松方向尚未确认')
-        if self.rotation_sign != -1:
-            raise ValueError('正向编码器仅供离线测试；正式入口不自动执行反转')
-        if self.remaining_engagement_mm < thread_rise(self.total_angle_deg, self.lead_mm)+self.engagement_reserve_mm:
-            raise ValueError('剩余有效啮合长度不足或尚未实测')
-        if self.trial_mode and not self.trial_confirmed:
-            raise ValueError('低电流受限试验须人工确认，不能作为已标定自动夹持')
-        if not self.trial_mode and not self.calibration_path:
-            raise ValueError('正式自动夹持需要已验证标定配置')
-
-    @property
-    def contacts(self):
-        return self.contact_left_a, self.contact_right_a
-
-    @property
-    def ceilings(self):
-        return self.max_left_a, self.max_right_a
-
-
-def thread_rise(angle_deg, lead_mm=4.5):
-    """累计旋松角→理想轴向位移，mm；负角仅供离线方向测试，无取模。"""
-    if not math.isfinite(angle_deg) or not math.isfinite(lead_mm) or lead_mm <= 0:
-        raise ValueError('累计角必须有限，导程必须为正')
-    return lead_mm*angle_deg/360.
-
-
-def thread_position(p0, angle_deg, lead_mm=4.5, axis=(0, 0, 1)):
-    origin, u = np.asarray(p0, float), np.asarray(axis, float)
-    if origin.shape != (3,) or u.shape != (3,) or not np.isfinite([origin, u]).all() or not np.isclose(np.linalg.norm(u), 1.):
-        raise ValueError('螺纹原点及单位轴向量无效')
-    return origin+u*thread_rise(angle_deg, lead_mm)
-
-
-def wrist_angle(zero_tick, actual_tick, direction=-1):
-    if direction not in (-1, 1):
-        raise ValueError('编码器方向须为±1')
-    return direction*(actual_tick-zero_tick)*TICK_DEG
-
-
-class SyncCoordinator:
-    """腕角反馈驱动升程；有限纠偏不依赖两边同时冻结后自行恢复。
-
-    腕角只前进；升程允许在correction_limit_mm内回调，不允许反转螺母。
-    所有输出仍须经过IK、量化、设备限位及回读保护。
-    """
-    def __init__(self, config, angle=0., rise=0., quantization_mm=0.):
-        self.c, self.angle, self.rise = config, angle, rise
-        self.angular_speed = self.axial_speed = 0.
-        self.quantization_mm = quantization_mm
-        self.blocked_s = 0.
-        self.mode = 'advance'
-
-    def update(self, actual_angle, support_rise, wrist_error, support_error, endpoint, dt):
-        if not all(math.isfinite(v) for v in (actual_angle,support_rise,wrist_error,support_error,endpoint,dt)) or not 0 < dt <= .1:
-            raise Fault('sync_input','同步反馈/周期无效')
-        theory = thread_rise(actual_angle,self.c.lead_mm)
-        error = support_rise-theory
-        if abs(error) > 2*self.c.sync_tolerance_mm:
-            raise Fault('sync_error','轴向同步误差超过中止阈值')
-        ready = wrist_error <= 8 and support_error <= 8 and abs(error) <= self.c.sync_tolerance_mm
-        self.mode = 'advance' if ready else 'correct'
-        if not ready:
-            self.blocked_s += dt
-            if self.blocked_s > self.c.correction_timeout_s:
-                raise Fault('sync_stall','有限纠偏未恢复同步，停止腕转及升程')
+        require(all(math.isfinite(v) for v in asdict(self).values()), '所有参数必须有限')
+        require(0 < self.z < self.top and self.clearance > 0, '检查螺母高度、杆顶和净空')
+        require(self.top+self.clearance+settings().radius <= HIGH,
+                '杆顶过高，130 mm 轮心撤离高度无法满足轮半径和净空')
+        require(2 < self.opening <= 120 and -180 <= self.heading <= 180,
+                '总开度须在 (2,120]°，十字夹持轴角度在 ±180° 内')
+        require(self.cable_min <= 0 <= self.cable_max and self.cable_min < self.cable_max
+                and init.EXTENDED_BOUNDS[0] <= self.neutral_tick <= init.EXTENDED_BOUNDS[1],
+                '线束角度区间须包含无扭转零位，核对零位原始 tick')
+        require(self.claw_trip > 0 and self.wrist_trip > 0, '必须填写实物允许的电流保护上限')
+        if self.calibrate:
+            require(self.turns == 0, '标定任务不得拧转')
+            radius = settings().radius
+            low, start, guided = height_window(self.z, self.top, self.clearance, radius)
+            require(not guided or low <= self.z+radius, '地面净空大于螺母中心高度，当前爪形假设下无法试夹')
+            require(low <= start <= HIGH-self.clearance, '试夹起点超出轮心可用区间')
         else:
-            self.blocked_s = 0.
-        if ready:
-            vmax = min(self.c.speed_deg_s, math.sqrt(2*self.c.wrist_accel_deg_s2*max(0,endpoint-self.angle)))
-            self.angular_speed = min(vmax,self.angular_speed+self.c.wrist_accel_deg_s2*dt)
-            proposed = min(endpoint,self.angle+self.angular_speed*dt,actual_angle+1.5)
-            self.angle = max(self.angle,proposed)
-        else:
-            self.angular_speed = 0.  # 保护性冻结不承诺机械加速度连续。
-        # 实际腕角为主参考；前馈最多1.5°的理论升程，不按墙钟累计抬升。
-        feedforward = min(thread_rise(max(0,self.angle-actual_angle),self.c.lead_mm),
-                          thread_rise(1.5,self.c.lead_mm)) if ready else 0.
-        deadband = max(.01,self.quantization_mm)
-        correction = -float(np.clip(error,-self.c.correction_limit_mm,self.c.correction_limit_mm)) if abs(error)>deadband else 0.
-        desired = float(np.clip(theory+feedforward+correction,0.,thread_rise(endpoint,self.c.lead_mm)))
-        speed = float(np.clip((desired-self.rise)/dt,-self.c.axial_speed_mm_s,self.c.axial_speed_mm_s))
-        speed = float(np.clip(speed,self.axial_speed-self.c.axial_accel_mm_s2*dt,
-                              self.axial_speed+self.c.axial_accel_mm_s2*dt))
-        step = float(np.clip(speed*dt,-self.c.axial_step_mm,self.c.axial_step_mm))
-        if abs(step) > abs(desired-self.rise) or step*(desired-self.rise) < 0:
-            step = desired-self.rise if step*(desired-self.rise) >= 0 else 0.
-        self.axial_speed = step/dt
-        self.rise = float(np.clip(self.rise+step,0.,thread_rise(endpoint,self.c.lead_mm)))
-        return dict(angle_deg=self.angle,rise_mm=self.rise,e_sync_mm=error,
-                    correction_mm=correction,state=self.mode,theoretical_rise_mm=theory)
+            require(self.pitch > 0 and self.turns > 0 and self.speed > 0 and
+                    abs(self.rotation) >= TICK_DEG and self.rise < min(self.remaining, self.top-self.z),
+                    '检查导程、圈数、转速及剩余螺纹，结束后螺母必须仍在杆上')
+
+    def signature(self, model, rows):
+        result = dict(grip=CROSS_GRIP, current_method=CURRENT_METHOD, model=model.model_id,
+                    opening=self.opening, heading=self.heading,
+                    x=self.x, y=self.y, z=self.z,
+                    devices=[[i, rows[i]['model'], rows[i]['offset']] for i in (*PAIR, WRIST)])
+        if self.fast:
+            result['timing'] = FAST_TIMING  # 电流样本及连续接触判定依赖采样节奏。
+        if self.z+TRIAL_OFFSET < NORMAL_LOW:
+            result.update(low_pose='vertical_72', top=self.top, clearance=self.clearance)
+        return result
 
 
-def support_pose(reference_feet, current_feet):
-    """固定接点假设下三点刚体配准，返回机身相对夹持参考的R/t和拟合残差。
+class HomeHardware(CartHardware):
+    """本任务独立回零只用公共初始化、组读和保持，不建立拧转配置。"""
+    operating_modes = MODES
+    initialization_arrival_tolerance = ARRIVAL_TICKS
+    motion_speed_scale = 1.
 
-    这是编码器+模型估计，不是IMU姿态；轮滚动/滑动时假设失效。
-    """
-    a,b = np.asarray(current_feet,float),np.asarray(reference_feet,float)
-    ac,bc = a.mean(0),b.mean(0)
-    if np.linalg.matrix_rank(a-ac,tol=1e-8) < 2:
-        raise Fault('support_geometry','三支撑点退化，不能估计姿态')
-    u,_,vt=np.linalg.svd((a-ac).T@(b-bc))
-    rotation=vt.T@np.diag([1,1,np.linalg.det(vt.T@u.T)])@u.T
-    translation=bc-rotation@ac
-    residual=np.linalg.norm(a@rotation.T+translation-b,axis=1)
-    return rotation,translation,residual
+    def __init__(self, port):
+        super().__init__(replace(settings(), wheel_speed=1.374, steer_speed=3.), port, 1000000)
 
 
-class NutHardware(Hardware):
-    operating_modes = {i: (3 if i in init.POSITION_MODE_IDS else 4) for i in IDS}
-    diagnostic_fields = dict(CART_DIAGNOSTIC_FIELDS, realtime_tick=(120, 2),
-                             temperature_limit=(31, 1), max_voltage=(32, 2), min_voltage=(34, 2))
+class NutHardware(HomeHardware):
+    def __init__(self, cfg, port):
+        super().__init__(port)
+        self.task = cfg
 
     def prepare_reader(self, rows):
-        self.initial_rows = {i: dict(r) for i, r in rows.items()}
-        for i, row in self.initial_rows.items():
-            spec(row['model'])
-            for key, address, size in (('temperature_limit',31,1),('max_voltage',32,2),
-                                       ('min_voltage',34,2),('current_limit',38,2),('firmware',6,1)):
-                row[key] = self.bus.read(i, address, size)
-        self.sequence = 0
+        # 公共初始化前拦截回正路径超线束范围的情形。
+        for i in (*PAIR, WRIST):
+            require(rows[i]['model'] == 1000, f'ID{i} 型号与本任务电流单位标定不符')
+        self.task.cable(rows[WRIST]['position'])
+        self.task.cable(init.initialization_branch_targets(rows, init.TARGETS)[WRIST])
         super().prepare_reader(rows)
 
     def read(self):
-        began = time.monotonic()
+        # 公共初始化在首次写入前和回零过程中也会调用本入口。
         rows = super().read()
-        self.sequence = getattr(self, 'sequence', 0)+1
-        for i, row in rows.items():
-            row.update(_sequence=self.sequence, _sample_monotonic_s=began,
-                       model=self.initial_rows[i]['model'])
+        self.task.cable(rows[WRIST]['position'])
+        for i in (*PAIR, WRIST):
+            limit = self.task.wrist_trip if i == WRIST else self.task.claw_trip
+            require(limit <= rows[i]['current_limit']*CURRENT_UNIT_MA,
+                    f'ID{i} 软件保护值超过设备电流上限，请核对 mA')
+            if abs(rows[i]['current_raw'])*CURRENT_UNIT_MA >= limit:
+                raise RuntimeError(f'ID{i} 电流达到实物保护上限，终止任务')
         return rows
 
-    def initialize(self, cancel):
-        anchors = super().initialize(cancel)
-        # 不使用推车倍率，不改变初始化速度，不写EEPROM限速或限位。
-        self.moving_ids = tuple(IDS)
-        profiles = {i: math.ceil((self.cfg.steer_speed if i == WRIST else
-                                 2. if i in init.WHEEL_IDS else 6.)/VELOCITY_UNIT)
-                    for i in IDS}
-        for i, value in profiles.items():
-            if value > self.initial_rows[i]['velocity_limit']:
-                raise RuntimeError(f'ID{i}本次任务速度超过设备Velocity Limit')
-        self.bus.group(112, 4, profiles)
-        rows = self.read()
-        if any(rows[i]['profile_velocity'] != profiles[i] for i in IDS):
-            raise RuntimeError('任务Profile Velocity回读不一致')
-        self.initial_rows = {i: dict(r, mode=rows[i]['mode'])
-                             for i, r in self.initial_rows.items()}
-        return anchors
+
+def support_margin(feet, body):
+    """三角形按 L1→L4→L3 逆时针。只计算机身原点假设下的静态投影。"""
+    tri = feet[[0, 3, 2], :2]
+    edge = np.roll(tri, -1, axis=0)-tri
+    delta = body[:2]-tri
+    return float(np.min((edge[:, 0]*delta[:, 1]-edge[:, 1]*delta[:, 0])
+                        / np.linalg.norm(edge, axis=1)))
 
 
-def joint_bounds(model, rows):
-    lower, upper = np.zeros((4, 4)), np.zeros((4, 4))
-    for k, ids in enumerate(init.LEGS.values()):
-        for j, i in enumerate(ids):
-            # 模式3尊重原始硬限位，不把4095转换为4096。
-            lo, hi = ((rows[i]['min'], rows[i]['max']) if j < 3 else
-                      init.initialization_bounds(i, rows[i]))
-            lower[k, j], upper[k, j] = np.sort(
-                model.encoder_sign[k, j]*(np.array([lo, hi])-model.zero[k, j])*TICK_DEG)
-    return lower, upper
+def smooth(u):
+    return u**3*(10+u*(-15+6*u))
 
 
-def encode(model, q, anchors):
-    result = dict(anchors)
-    for k, ids in enumerate(init.LEGS.values()):
-        for j, i in enumerate(ids):
-            result[i] = int(round(model.zero[k, j]+q[k, j]/(model.encoder_sign[k, j]*TICK_DEG)))
+def cruise_progress(u, ramp):
+    """两端余弦加减速，中间匀速。最大导数为 1/(1-ramp)。"""
+    t = min(u, 1.-u)
+    if t < ramp:
+        distance = .5*(t-ramp/math.pi*math.sin(math.pi*t/ramp))
+    else:
+        distance = t-.5*ramp
+    fraction = distance/(1.-ramp)
+    return fraction if u <= .5 else 1.-fraction
+
+
+def jaw_progress(u):
+    return cruise_progress(u, JAW_RAMP)
+
+
+def travel_progress(u):
+    return cruise_progress(u, TRAVEL_RAMP)
+
+
+def travel_timing(duration, fast):
+    """只换时间曲线。按新旧峰值导数之比缩短计划用时，保留关节速度限制。"""
+    if not fast or duration < 3.:
+        return duration, smooth
+    return duration/((1.-TRAVEL_RAMP)*SMOOTH_PEAK), travel_progress
+
+
+def jog_targets(height, low, high, low_mode):
+    """按同一组已检查的目标生成按钮和执行指令，低位末段只允许精调。"""
+    targets = {}
+    for step in (1, -1, -5, -10):
+        end = height+step
+        if not low <= end <= high or (low_mode and step < -1 and end < low+10):
+            continue
+        label = '上移' if step > 0 else '下移'
+        targets[f'{label} {abs(step)} mm'] = end
+    return targets
+
+
+def jaw_jog_ticks(open_ticks, index):
+    """从预张目标按累计角度取整，往返同一档始终落在相同的编码器目标上。"""
+    return open_ticks - round(index * JAW_JOG_DEG / (2 * TICK_DEG))
+
+
+def jaw_jog_actions(open_ticks, history):
+    """history 从预张档 0 开始。撤回展示实际运动方向，不跨越本次试夹。"""
+    index = history[-1]
+    actions = {}
+    if jaw_jog_ticks(open_ticks, index+1) > 0:
+        actions[f'收爪 {JAW_JOG_DEG}°'] = index+1
+    if index > 0:
+        actions[f'张爪 {JAW_JOG_DEG}°'] = index-1
+    if len(history) > 1:
+        direction = '张爪' if history[-2] < index else '收爪'
+        actions[f'撤回上一步（{direction}）'] = history[-2]
+    return actions
+
+
+class Path:
+    """共用全轴连续 tick 曲线，基准时长按五次时间缩放计算。"""
+    def __init__(self, name, samples, rates):
+        self.name = name
+        u = np.linspace(0., 1., len(samples))
+        values = np.array([[p[i] for i in IDS] for p in samples])
+        self.curve = PchipInterpolator(u, values, axis=0)
+        # 在每段端点及一阶导数极值处精确限制峰值速度。
+        a, b, c, _ = self.curve.c
+        width = np.diff(u)[:, None]
+        root = np.clip(np.divide(-b, 3*a, out=np.zeros_like(b), where=a != 0), 0., width)
+        vmax = np.maximum.reduce([abs(c), abs((3*a*width+2*b)*width+c),
+                                  abs((3*a*root+2*b)*root+c)])
+        self.duration = max(.6, float(np.max(vmax/rates))*TICK_DEG*SMOOTH_PEAK)
+
+    def at(self, u):
+        return dict(zip(IDS, np.rint(self.curve(u)).astype(int).tolist()))
+
+
+class Plan:
+    """使用本次初始化的连续零位和设备限位，向上取正肘角分支。"""
+    def __init__(self, cfg, model, initial, rows, profiles):
+        self.cfg, self.model, self.initial = cfg, model, initial
+        self.bounds = {i: init.initialization_bounds(i, rows[i]) for i in IDS}
+        self.rates = np.array([min(profiles[i]*VELOCITY_UNIT,
+                                   1. if i in PAIR else 3.) for i in IDS])
+        self.free_jaw_speed = min(FREE_JAW_SPEED, *(profiles[i]*VELOCITY_UNIT for i in PAIR))
+        self.speed = min(cfg.speed, self.rates[IDS.index(WRIST)])
+        self.radius = settings().radius
+        self.home = model.angles(initial)
+        require(np.max(abs(self.home[:, :3])) < 1e-7, '须从公共初始化零位预检')
+        self.feet = np.array([model.fk(k, q) for k, q in enumerate(self.home)])
+        self.origin = self.radius-self.feet[1, 2]
+        self.lower, self.upper = np.empty((2, 4, 4))
+        for k, ids in enumerate(LEG_IDS):
+            for j, i in enumerate(ids):
+                angles = (np.array(self.bounds[i])-model.zero[k, j])*model.encoder_sign[k, j]*TICK_DEG
+                self.lower[k, j], self.upper[k, j] = sorted(angles)
+        # 按实物摆位反求平移，避免把四舍五入后的偏移再当硬约束。
+        self.work = np.array([54., -82., 82., self.home[1, 3]])
+        p = model.fk(1, self.work)
+        self.offset = np.array([cfg.x, cfg.y, HIGH-self.origin])-p
+        require(max(self.offset[:2]) <= 0, '该摆位要求机身向前或向左偏移，请返回推荐摆位')
+        self.margin = support_margin(self.feet, self.offset)
+        require(self.margin >= MIN_MARGIN+1, f'三腿支撑裕量不足，当前 {self.margin:.1f} mm')
+        self.open_ticks = math.floor(cfg.opening/(2*TICK_DEG))
+        self.signature = cfg.signature(model, rows)
+        self.cal = None
+        taught_phase = None
+        if not cfg.calibrate:
+            require(CALIBRATION.exists(), '先完成两次实测标定')
+            data = json.loads(CALIBRATION.read_text(encoding='utf-8'))
+            require(data.get('signature') == self.signature, '请按当前十字凸臂、开度、位置和硬件重新试夹')
+            require(data.get('result'), '上次标定未通过，须重新实测')
+            taught_phase = data.get('wrist_phase')
+            require(type(taught_phase) is int and 0 <= taught_phase < 4096,
+                    '缺少十字台阶试夹时的 J4 朝向，须重新标定')
+            self.cal = calibrate(data['empty'], data['trials'], cfg)
+        self.low, self.height, self.low_mode = height_window(
+            cfg.z, cfg.top, cfg.clearance, self.radius, self.cal['offset'] if self.cal else None)
+        self.align = self.wrist_target(taught_phase)
+        self.end = self.align+round(cfg.rotation/TICK_DEG)
+        require(self.low <= self.height and self.height+cfg.rise <= HIGH-cfg.clearance,
+                '夹持、上升和撤离行程不够，请调整螺母高度或圈数')
+        self.build()
+
+    def wrist_target(self, taught_phase=None):
+        # TCP +X 对准所选两个相对凸臂的连线。首次允许交换两端，不换到另一对臂。
+        # 标定后只比较相位，保留两半爪各自接触的台阶。发送的目标始终保留多圈坐标。
+        a = self.model.phi[1]-self.work[0]-self.cfg.heading
+        choices = []
+        for n in range(-2, 3):
+            tick = self.initial[WRIST]+round((a+180*n)/TICK_DEG)
+            if taught_phase is not None and (tick-self.initial[WRIST]) % 4096 != taught_phase:
+                continue
+            try:
+                for t in (tick, tick+round(self.cfg.rotation/TICK_DEG)):
+                    self.cfg.cable(t)
+                    lo, hi = self.bounds[WRIST]
+                    require(lo <= t <= hi, 'J4 限位')
+                choices.append(tick)
+            except ValueError:
+                continue
+        require(choices, '按指定凸臂及试夹朝向对准、拧转会超出 J4 线束或设备行程')
+        return min(choices, key=lambda t: abs(t-self.initial[WRIST]))
+
+    def pose(self, body, *, lift=0., arm=None):
+        q = self.home.copy()
+        for k in range(4):
+            if k == 1 and arm is not None:
+                q[k] = arm
+                continue
+            point = self.feet[k]-body
+            if k == 1:
+                point[2] += lift
+            candidates = self.model.ik_candidates(k, point, self.home[k], self.lower[k], self.upper[k])
+            # 径向正支、解析式中肘角取负，对应机械 q3 >= 0。
+            match = dict(candidates).get((0, 1))
+            require(match is not None, f'L{k+1} 该姿态无连续限位内解，机身位移 {body.round(2)}')
+            q[k] = match
+        return q
+
+    def axial_pose(self, height, shift):
+        arm = self.work.copy()
+        if self.low_mode:
+            # 高位 82° 渐变为低位 72°，减小支撑腿下蹲量。保持 q2+q3=0，
+            # 由三腿抵消弯曲产生的水平偏移，轮心始终位于螺杆轴线上。
+            u = min(1., (HIGH-height)/(HIGH-NORMAL_LOW))
+            arm[2] -= 10.*smooth(u)
+            arm[1] = -arm[2]
+        body = np.array([self.cfg.x, self.cfg.y, height-self.origin])-self.model.fk(1, arm)
+        body[:2] += shift
+        return self.pose(body, arm=arm)
+
+    def encode(self, q):
+        out = dict(self.initial)
+        for k, ids in enumerate(LEG_IDS):
+            out.update(zip(ids, self.model.zero[k]+q[k]*self.model.encoder_sign[k]/TICK_DEG))
+        return out
+
+    def estimate(self, ticks):
+        q = self.model.angles(ticks)
+        points = np.array([self.model.fk(k, q[k]) for k in range(4)])
+        shifts = (self.feet-points)[list(SUPPORT)]
+        body = shifts.mean(axis=0)
+        world = points+body
+        world[:, 2] += self.origin
+        return (body, world, support_margin(self.feet, body), float(np.max(
+            np.linalg.norm(shifts-body, axis=1))), float(abs(q[1, 1]+q[1, 2])))
+
+    def check_ticks(self, ticks):
+        require(ticks.keys() == self.initial.keys(), '目标必须覆盖 24 台')
+        for i, t in ticks.items():
+            lo, hi = self.bounds[i]
+            require(lo <= t <= hi, f'ID{i} 位置 {t} 超出 {lo}…{hi}')
+        self.cfg.cable(ticks[WRIST])
+        phase = sum(ticks[i]-self.initial[i] for i in PAIR)
+        require(0 <= phase <= 2*self.open_ticks, '半爪目标超出张开范围')
+
+    def check_axial(self, ticks, height, shift):
+        """补偿改变的是机身平移目标。保护距离始终相对原螺杆中心。"""
+        self.check_ticks(ticks)
+        _, world, margin, residual, tilt = self.estimate(ticks)
+        tcp = world[1]
+        radial = tcp[:2]-[self.cfg.x, self.cfg.y]
+        require(residual < 1. and margin >= MIN_MARGIN, '轴向路径支撑残差或裕量超限')
+        require(tcp[2] >= self.low-.6, '量化后的轮心高度低于预留净空')
+        require(np.linalg.norm(radial-shift) < 1. and np.linalg.norm(radial) <= AXIS_LIMIT_MM
+                and tilt < .2 and abs(tcp[2]-height) < 1., '轴向路径对轴、倾角或高度误差过大')
+        for k in SUPPORT:
+            require(np.linalg.norm(world[k]-tcp) > 2*self.radius+5, '轴向路径轮爪间距不足')
+            require(np.linalg.norm(world[k, :2]-[self.cfg.x, self.cfg.y])
+                    > self.radius+self.cfg.clearance, '支撑轮与螺杆过近')
+
+    def path(self, name, poses, *, supported=False, shift=None):
+        path = Path(name, [self.encode(q) for q in poses], self.rates)
+        last = None
+        for u in np.linspace(0., 1., 2*len(poses)-1):
+            ticks = path.at(u)
+            if last:
+                require(max(abs(ticks[i]-last[i]) for i in IDS)*TICK_DEG < 5,
+                        name+' 逆解不连续')
+            last = ticks
+            if shift is not None:
+                self.check_axial(ticks, self.low+(HIGH-self.low)*u, shift)
+                continue
+            self.check_ticks(ticks)
+            body, world, margin, residual, tilt = self.estimate(ticks)
+            tcp = world[1]
+            require(residual < 1. and tcp[2] >= self.radius-1., name+' 支撑或地面残差过大')
+            if supported:
+                require(margin >= MIN_MARGIN, name+' 支撑裕量不足')
+            else:
+                home = self.feet[1]+[0, 0, self.origin]
+                require(np.linalg.norm(tcp-home) < 1., name+' 四足平移不一致')
+            require(min(np.linalg.norm(world[k]-tcp) for k in SUPPORT) > 2*self.radius+5,
+                    name+' 轮爪间距不足')
+            radial = np.linalg.norm(tcp[:2]-[self.cfg.x, self.cfg.y])
+            for k in SUPPORT:
+                require(np.linalg.norm(world[k, :2]-[self.cfg.x, self.cfg.y])
+                        > self.radius+self.cfg.clearance, name+' 支撑轮与螺杆过近')
+            distance = math.hypot(radial, max(0., tcp[2]-self.cfg.top))
+            require(distance >= self.radius+self.cfg.clearance-.6, name+' 与螺杆净空不足')
+        return path
+
+    def build(self):
+        u = np.linspace(0., 1., 101)
+        lower = self.offset*[0, 0, 1]
+        squat = [self.pose(lower*t*t) for t in u]
+        shift = [self.pose(lower+(self.offset-lower)*t) for t in u]
+        trial = [self.pose(self.offset, lift=6*t) for t in u]
+        raised = self.work.copy()
+        raised[0] = trial[-1][1, 0]
+        lift = [self.pose(self.offset, arm=trial[-1][1]*(1-t)+raised*t) for t in u]
+        swing = [self.pose(self.offset, arm=raised*(1-t)+self.work*t) for t in u]
+        self.prep = [self.path('下蹲', squat), self.path('重心右后移', shift)]
+        self.trial = self.path('试抬 6 mm', trial, supported=True)
+        self.lift = self.path('抬至撤离高度', lift, supported=True)
+        self.swing = self.path('移至螺杆轴线', swing, supported=True)
+        self.track = self.nominal_track = self.axial_track(np.zeros(2))
+        require(self.track.at(1.) == self.swing.at(1.), '轴向升降与对准姿态不连续')
+        # 其余段为单调的独立轴运动，预检端点笛卡尔积和反向撤离的整段 J4 分支。
+        for wrist in (self.initial[WRIST], self.align, self.end):
+            for opening in (0, self.open_ticks):
+                ticks = self.track.at(1.)
+                ticks[WRIST] = wrist
+                ticks.update({i: self.initial[i]+opening for i in PAIR})
+                self.check_ticks(ticks)
+        require(self.prep[0].at(0.) == self.initial, '预检起点偏离初始化')
+        self.max_height = HIGH-self.cfg.clearance
+
+    def axial_track(self, shift):
+        require(np.linalg.norm(shift) <= TRIM_BUDGET+1e-8, '补偿位移超限')
+        vertical = [self.axial_pose(h, shift) for h in np.linspace(self.low, HIGH, 161)]
+        return self.path('轴向升降', vertical, supported=True, shift=shift)
+
+    def axial(self, height, wrist, jaws, *, track=None):
+        require(self.low-1e-7 <= height <= HIGH+1e-7, '轮心高度超出已检区间')
+        ticks = (self.track if track is None else track).at((height-self.low)/(HIGH-self.low))
+        ticks[WRIST] = wrist
+        ticks.update(jaws)
+        return ticks
+
+
+def contact_window(positions, velocities):
+    """低速下原始速度常为零，必须同时检查编码器位置是否趋于稳定。"""
+    return (len(positions) >= CONTACT_SAMPLES and not any(velocities)
+            and max(positions)-min(positions) <= 1)
+
+
+def calibrate(empty, trials, cfg):
+    """以原始回读重新生成判据，不信任文件里缓存的阈值。"""
+    require(len(trials) >= 2, '至少需要两次独立试夹')
+    heights = np.array([t['height'] for t in trials], float)
+    openings = np.array([t['opening'] for t in trials], float)
+    low, _, _ = height_window(cfg.z, cfg.top, cfg.clearance, settings().radius)
+    require(np.ptp(heights) <= 1, '两次回算夹持高度差超过 1 mm')
+    taught = heights
+    if cfg.z+TRIAL_OFFSET < NORMAL_LOW:
+        # 低位复用已验证的点动指令，避免把编码器量化及跟随残差再次加到下一次指令。
+        taught = np.array([t['command_height'] for t in trials], float)
+        require(np.max(abs(heights-taught)) <= SYNC_ERROR and np.ptp(taught) <= 1,
+                '回算高度与点动目标不一致，请核对机身是否滑移')
+        require(np.all(taught-cfg.z <= settings().radius), '夹持偏距超过轮半径假设，请核对爪尖和高度')
+    require(np.all((taught >= low) & (taught <= HIGH-cfg.clearance)), '试夹高度不在轴向行程内')
+    require(np.ptp(openings) <= 3 and np.all((openings > 2) & (openings < cfg.opening-2)),
+            '两次接触开度不一致或过于接近行程端点')
+    result = dict(offset=float(taught.mean()-cfg.z), feedback_offset=float(heights.mean()-cfg.z),
+                  window=[float(openings.min()-2), float(openings.max()+2)], sides=[])
+    for k, i in enumerate(PAIR):
+        def column(samples, field, count):
+            values = np.array([abs(s[field][k]) for s in samples], float)
+            require(len(values) >= count and np.isfinite(values).all(), f'ID{i} 标定样本不足')
+            return values
+
+        rest = column(empty['rest'], 'ma', 8)
+        free = column(empty['motion'], 'ma', 10)
+        # 1°/s 低于速度寄存器的一档。用有方向的实际行程和多次位移验证空载收爪。
+        positions = np.array([s['position'][k] for s in empty['motion']], float)
+        travel = positions[0]-positions[-1]
+        expected = math.floor(cfg.opening/(2*TICK_DEG))
+        require(np.isfinite(positions).all() and travel >= .8*expected
+                and np.count_nonzero(np.diff(positions) < 0) >= 3,
+                f'ID{i} 空载实测收爪 {travel:g} tick，预期约 {expected} tick，请检查开合行程')
+        onset = [column(t['onset'], 'ma', CONTACT_SAMPLES) for t in trials]
+        hold = [column(t['hold'], 'ma', 8) for t in trials]
+        lo, hi = result['window']
+        local = [s for s in empty['motion'] if lo <= s['opening'] <= hi]
+        local_free = column(local, 'ma', 10)
+        for t in trials:
+            for stage in ('onset', 'hold'):
+                samples = t[stage]
+                require(all(lo <= s['opening'] <= hi for s in samples),
+                        f'ID{i} 接触或保持开度超出试夹范围')
+                require(contact_window([s['position'][k] for s in samples],
+                                       [s['speed'][k] for s in samples]), f'ID{i} 接触或夹持未停稳')
+        baseline = float(np.median(free))
+        # 接触须超过整段空载上界。夹稳后仅在标定开度内，以静止和同开度空载上界复核。
+        ceiling = float(max(rest.max(), free.max()))
+        floor = float(min(v.min() for v in onset))
+        hold_ceiling = float(max(rest.max(), local_free.max()))
+        hold_floor = float(min(v.min() for v in hold))
+        require(max(v.max() for v in onset+hold+[rest, free]) < cfg.claw_trip,
+                f'ID{i} 样本达到当前保护值，检查夹持配置')
+        require(floor-ceiling >= 2*CURRENT_UNIT_MA-1e-9,
+                f'ID{i} 空载上界 {ceiling:.1f} 与接触下界 {floor:.1f} mA 未充分分离，重新标定')
+        require(hold_floor-hold_ceiling >= 2*CURRENT_UNIT_MA-1e-9,
+                f'ID{i} 同开度空载及静止上界 {hold_ceiling:.1f} 与保持下界 {hold_floor:.1f} mA 未充分分离')
+        threshold = (floor+ceiling)/2
+        result['sides'].append(dict(id=i, base=baseline, rest=float(np.median(rest)),
+                                    noise=float(np.std(free)), ceiling=ceiling,
+                                    delta=threshold-baseline, threshold=threshold,
+                                    hold_threshold=(hold_floor+hold_ceiling)/2,
+                                    hold_ceiling=hold_ceiling, travel_ticks=float(travel)))
     return result
 
 
+class Halt(Exception):
+    """停止任务，仍有可靠通信时继续保持和监测，不能恢复轨迹。"""
+
+
+def jaw_phase(targets, actual):
+    """与公共轮爪相位检查使用相同的有符号误差之和。"""
+    return abs(sum(targets[i]-actual[i] for i in PAIR))
+
+
 @dataclass
-class NutPlan:
-    squat: np.ndarray
-    approach: np.ndarray
-    rise: np.ndarray
-    body_before_mm: float
-    axis_xy: np.ndarray
-    target_q: np.ndarray
-    lower: np.ndarray
-    upper: np.ndarray
-    quantization_peak_mm: float
+class JawFollow:
+    """每个开合动作独立计时，两半爪共用进度，等待期间不累积下一步。"""
+    scale: float = 1.
+    ready: int = 0
+    waited: float = 0.
+
+    def hold(self):
+        self.scale = 0.
+        self.ready = 0
+
+    def observe(self, phase, dt):
+        if phase >= JAW_WAIT:
+            self.hold()
+        if dt <= 0:
+            self.ready = 0
+            return
+        if self.scale == 0:
+            self.waited += dt
+            self.ready = self.ready+1 if phase <= JAW_RESUME else 0
+            if self.ready < JAW_READY_SAMPLES:
+                if self.waited >= JAW_WAIT_SECONDS:
+                    raise Halt(f'L2 轮爪等待跟随 {JAW_WAIT_SECONDS:g} 秒未恢复，当前相位误差 {phase} tick')
+                return
+            self.ready = 0
+            self.waited = 0.
+            self.scale = .25
+            return
+        # 8、9、10、11 tick 对应 80%、60%、40%、20%。减速立即生效，恢复逐步提速。
+        limit = (JAW_WAIT-phase)/(JAW_WAIT-JAW_RESUME+1)
+        self.scale = min(1., limit, self.scale+min(dt, FAST_PERIOD))
+
+    def permits(self, targets, actual):
+        if jaw_phase(targets, actual) > JAW_WAIT:
+            self.hold()
+        return self.scale > 0.
 
 
-def build_plan(c, initial, rows, model, checkpoint=None):
-    """设备限位内搜索竖直J4姿态，并检查下蹲、接入和完整4.5 mm支撑升程。
-
-    不模拟设备。运行时仅使用本次实机初始化参考与回读限位；采样预检不等于
-    全机碰撞/稳定性证明。工件在接入姿态完成后才放入，避免盲目下降到夹具。
-    """
-    c.validate()
-    q0 = model.angles(initial)
-    if np.max(abs(q0[:, :3])) > .2:
-        raise ValueError('须先完成公共初始化零位')
-    lower, upper = joint_bounds(model, rows)
-    feet = np.array([model.fk(k, q0[k]) for k in range(4)])
-    if np.max(abs(feet[:, 2]+c.body_height_mm-settings().radius)) > 5:
-        raise ValueError('实测机身原点高度与初始化轮心/轮半径不符超过5 mm，请核对原点和地面')
-    errors = []
-    last_check = time.monotonic()
-    def keep_alive():
-        nonlocal last_check
-        if checkpoint is not None and time.monotonic()-last_check >= .15:
-            checkpoint()
-            last_check = time.monotonic()
-    # 优先沿用用户计划的J1=0,J2=-30,J3=30；必要时更弯曲以留升程余量。
-    for bend in (30., 35., 40., 45., 50., 55., 60.):
-        keep_alive()
-        try:
-            target = q0[1].copy()
-            target[:3] = (0., -bend, bend)
-            if np.any(target[:3] < lower[1, :3]+2) or np.any(target[:3] > upper[1, :3]-2):
-                raise ValueError('L2候选关节余量不足2°')
-            tcp = model.fk(1, target)
-            height = c.grip_height_mm+c.grip_drop_mm-tcp[2]
-            drop = c.body_height_mm-height
-            full_rise = thread_rise(c.total_angle_deg, c.lead_mm)
-            if not full_rise+2 <= drop <= 80:
-                raise ValueError('下蹲量不能为完整升程留出2 mm余量，或超过80 mm')
-            u = np.linspace(0., 1., max(201, math.ceil(drop/.25)+1))
-            squat = np.repeat(q0[None], len(u), axis=0)
-            for k in range(4):
-                keep_alive()
-                points = feet[k]+np.column_stack((np.zeros(len(u)), np.zeros(len(u)), drop*u))
-                squat[:, k] = model.ik_path(k, points, q0[k], lower[k], upper[k])
-            approach = np.repeat(squat[-1][None], 301, axis=0)
-            start_tcp = model.fk(1,squat[-1,1])
-            points = start_tcp+np.linspace(0,1,301)[:,None]*(tcp-start_tcp)
-            approach[:,1] = model.ik_path(1,points,squat[-1,1],lower[1],upper[1])
-            if np.max(abs(approach[-1,1]-target)) > 1e-3:
-                raise ValueError('空间接入路径不能连续到达指定竖直构型')
-            # 轮爪包络保守检查，不能替代夹具和臂杆实测净空。
-            for q in approach:
-                keep_alive()
-                # 起点仍可能接地；允许原接地点零间隙，终点另由配置要求1 mm。
-                if model.fk(1, q[1])[2]+height < c.swept_down_mm-1e-6:
-                    raise ValueError('L2接入路径的轮爪最低包络接近/穿过地面')
-            rise = np.repeat(approach[-1][None], max(81, math.ceil(c.total_angle_deg)+1), axis=0)
-            z = np.linspace(0., full_rise, len(rise))
-            for k in SUPPORT:
-                keep_alive()
-                base = model.fk(k, rise[0, k])
-                points = base-np.column_stack((np.zeros(len(z)), np.zeros(len(z)), z))
-                rise[:, k] = model.ik_path(k, points, rise[0, k], lower[k], upper[k])
-                if (np.any(rise[:, k, :3] < lower[k, :3]+2) or
-                        np.any(rise[:, k, :3] > upper[k, :3]-2)):
-                    raise ValueError(f'L{k+1}支撑升程关节余量不足2°')
-            # J4正机械角沿朝下轴旋转，俯视逆时针对应负360°，保留多圈编码器。
-            wrist_end = target[3]+c.rotation_sign*c.total_angle_deg
-            if not lower[1, 3] <= wrist_end <= upper[1, 3]:
-                raise ValueError('J4整圈超过本次设备/软件位置限位，不能取模或取消限位')
-            # 对量化路径检查竖直轴及三腿预计升程误差，覆盖整段而非只验终点。
-            ref = np.array([model.fk(k, model.angles(encode(model, rise[0], initial))[k])
-                            for k in SUPPORT])
-            peak = 0.
-            for index, q in enumerate(rise):
-                keep_alive()
-                actual = model.angles(encode(model, q, initial))
-                shift = ref-np.array([model.fk(k, actual[k]) for k in SUPPORT])
-                peak = max(peak, float(np.max(np.linalg.norm(shift-[0, 0, z[index]], axis=1))))
-                if peak > c.sync_tolerance_mm:
-                    raise ValueError('编码器量化已超过所设模型同步容差')
-            axis = model.fk_pose(1, target)[:3, 1]
-            if axis[2] > -.999:
-                raise ValueError('J4朝下轴未对齐竖直方向')
-            return NutPlan(squat, approach, rise, height, tcp[:2], target, lower, upper, peak)
-        except ValueError as exc:
-            errors.append(f'{bend:g}°: {exc}')
-    raise ValueError('没有满足本次实机限位的完整路径：'+'；'.join(errors))
+def axis_settled(radial, rows, targets):
+    """对轴恢复必须同时满足位置与停稳条件，不能只看轮心估计值。"""
+    return radial <= AXIS_LIMIT_MM and all(
+        abs(rows[i]['position']-targets[i]) <= ARRIVAL_TICKS and rows[i]['velocity'] == 0
+        for i in IDS)
 
 
-class ContactDetector:
-    """单侧：持续电流上升+位置停滞+确有闭合误差，排除空行程末端。"""
-    def __init__(self, start, closed, baseline, noise, threshold, *, motor_id=10,
-                 dynamic=None, delta_a=.02, duration_s=.5, stall_ticks=3, require_dynamic=False):
-        self.start, self.closed = start, closed
-        self.input_threshold, self.baseline, self.noise = threshold, baseline, noise
-        self.motor_id, self.dynamic, self.delta_a = motor_id, dynamic, delta_a
-        self.duration_s, self.stall_ticks = duration_s, stall_ticks
-        self.require_dynamic = require_dynamic
-        self.threshold = max(threshold, baseline+max(delta_a, 4*noise))
-        self.source = 'static_trial_fallback'
-        self.peak_speed = 0.
-        self.last_time = None
-        self.samples = deque()
-
-    def update(self, now, row, goal):
-        if self.last_time is not None and (now <= self.last_time or now-self.last_time > .2):
-            self.samples.clear()
-            self.last_time = now
-            return False
-        self.last_time = now
-        self.peak_speed = max(self.peak_speed, abs(row['velocity'])*VELOCITY_UNIT)
-        estimate = (self.dynamic.estimate(self.motor_id,(row['position']-self.closed)*TICK_DEG,
-                                         abs(row['velocity'])*VELOCITY_UNIT,'close')
-                    if self.dynamic else None)
-        if estimate:
-            self.threshold = max(self.input_threshold,estimate['p95_a']+self.delta_a)
-            self.source = estimate['source']
-        elif self.require_dynamic:
-            raise Fault('calibration_coverage', f'ID{self.motor_id}超出动态基线覆盖域')
-        self.samples.append((now, row['position'], abs(current_a(1000,row['current_raw'])),
-                             abs(row['velocity']), self.threshold))
-        while len(self.samples) > 1 and self.samples[1][0] <= now-self.duration_s:
-            self.samples.popleft()
-        if now-self.samples[0][0] < self.duration_s or len(self.samples) < 4:
-            return False
-        values = list(self.samples)
-        return (self.start-row['position'] >= 4 and row['position']-self.closed > 12
-                and row['position']-goal >= 4
-                and self.peak_speed >= VELOCITY_UNIT
-                and max(v[1] for v in values)-min(v[1] for v in values) <= self.stall_ticks
-                and all(v[2] >= v[4] and v[3]*VELOCITY_UNIT < self.peak_speed for v in values))
+def trim_increment(error, used, steps):
+    """误差方向为螺杆中心减去轮心。按走过的总路程计量，反向也消耗预算。"""
+    distance = float(np.linalg.norm(error))
+    if not math.isfinite(distance) or distance <= TRIM_GOAL:
+        raise Halt('轴偏补偿输入无效或已在目标区间内')
+    if distance > AXIS_LIMIT_MM:
+        raise Halt('轴偏超过保护值，禁止横移')
+    step = min(distance*TRIM_GAIN, TRIM_STEP, TRIM_BUDGET-used)
+    if steps >= TRIM_MAX_STEPS or step <= 1e-6:
+        raise Halt('轴偏补偿已达次数或行程上限，请检查夹具对中与支撑')
+    return error*(step/distance)
 
 
-class NutController:
-    """单线程独占总线；GUI只发命令，等待人工时仍回读24台并喂看门狗。"""
-    def __init__(self, port, baud, speed=12., *, backend=None, external_provider=None):
-        self.io = backend or NutHardware(replace(settings(), wheel_speed=2., steer_speed=speed), port, baud)
-        self.model = Kinematics()
-        self.commands, self.events = queue.Queue(), queue.Queue()
-        self.stop = threading.Event()
+class Controller:
+    def __init__(self, cfg, port):
+        self.cfg = cfg
+        self.home_only = cfg is None
+        if self.home_only:
+            self.io = HomeHardware(port)
+        else:
+            cfg.validate()
+            self.model = Kinematics()
+            self.io = NutHardware(cfg, port)
+        self.events, self.commands = queue.Queue(), queue.Queue()
+        self.quit, self.abort, self.pause = threading.Event(), threading.Event(), threading.Event()
+        self.thread = threading.Thread(target=self.run, name='nut-hardware', daemon=False)
         self.last_ui = time.monotonic()
-        self.thread = None
-        self.c = None
-        self.held = False
-        self.log = None
-        self.phase = '初始化'
-        self.last_cycle = None
-        self.last_telemetry = 0.
-        self.pause = threading.Event()
-        self.paused_seconds = 0.
-        self.safety = SafetyMachine()
-        self.monitor = None
-        self.feedback_at = None
-        self.external = ExternalMeasurements(external_provider)
-        self.sync = {}
-        self.contact_info = {}
-        self.hold_bands = {}
-        self.calibration = None
-        self.experiment_dir = None
-        self.reference = None
-        self.cumulative_target_deg = 0.
-        self.last_send_s = 0.
+        self.stage = '初始化'
+        self.phase = 0
+        self.automatic = False
+        self.serial = 0
+        self.log = self.joints = self.plan = None
+        self.guard = CartCycleGuard()
+        self.jaw_follow = None
+        self.lifted = self.axial_active = self.gripping = self.stopped = False
+        self.turn_zero = None
+        self.loss = 0
+        self.turn = self.rise = self.sync = 0.
+        self.last = self.read_started = self.elapsed = 0.
+        self.fast = not self.home_only and cfg.fast
+        self.shift = np.zeros(2)
+        self.trim_used = 0.
+        self.trim_steps = 0
 
     def is_set(self):
-        return self.stop.is_set() or time.monotonic()-self.last_ui > 2
-
-    def emit(self, kind, **values):
-        event = dict(kind=kind, phase=self.phase, monotonic_s=time.monotonic(),
-                     timestamp_utc=datetime.now(timezone.utc).isoformat(), **values)
-        self.events.put(event)
-        if self.log:
-            self.log.write(json.dumps(event, ensure_ascii=False)+'\n')
+        return (self.quit.is_set() or time.monotonic()-self.last_ui > 2.
+                or (self.abort.is_set() and self.stage == '初始化'))
 
     def report_torque(self, rows):
-        self.emit('notice', text=f'初始化实测力矩 {sum(r["torque"] == 1 for r in rows.values())}/24')
+        """公共初始化进度回调，只显示本轮已读到的目标和反馈。"""
+        targets = {i: rows[i]['device_goal'] for i in IDS}
+        self.emit('live', joints=joint_diagnostics(rows, targets))
 
-    def start(self):
-        self.thread = threading.Thread(target=self.run, daemon=False)
-        self.thread.start()
+    def emit(self, kind, **info):
+        if self.log and kind != 'live':
+            self.log.write(json.dumps(dict(time=time.time(), kind=kind, **info),
+                                      ensure_ascii=False, default=str)+'\n')
+            if kind != 'sample':
+                self.log.flush()
+        if kind != 'sample':
+            self.events.put(dict(kind=kind, **info))
 
-    def bounds(self, i):
-        row = self.io.initial_rows[i]
-        return ((row['min'], row['max']) if i in init.POSITION_MODE_IDS else
-                init.initialization_bounds(i, row))
+    def state(self, text, actions=(), *, jaws=False):
+        self.jaw_follow = JawFollow() if jaws else None
+        self.serial += 1
+        self.stage = text
+        self.elapsed = 0.
+        self.emit('state', text=text, actions=actions, serial=self.serial,
+                  phase=self.phase, automatic=self.automatic)
 
-    def send(self, targets):
-        if self.is_set():
-            raise InterruptedError('停止请求或界面心跳中断')
-        if set(targets) != set(IDS):
-            raise ValueError('目标必须包含全部24台')
-        if self.feedback_at is None or time.monotonic()-self.feedback_at > .3:
-            raise Fault('stale_feedback', '下发前反馈已过期')
-        for i, tick in targets.items():
-            lo, hi = self.bounds(i)
-            if not lo <= tick <= hi:
-                raise RuntimeError(f'ID{i}目标超出本次回读限位')
-        began = time.monotonic()
-        self.io.send(targets)
-        self.last_send_s = time.monotonic()-began
-        self.targets = dict(targets)
-
-    def active_time(self):
-        return time.monotonic()-self.paused_seconds
-
-    def request_pause(self):
-        self.pause.set()
-
-    def _read_tick(self):
-        if self.is_set():
-            raise InterruptedError('停止请求或界面心跳中断')
-        began = time.monotonic()
-        if self.last_cycle is not None and began-self.last_cycle > .75:
-            raise RuntimeError('控制周期超过750 ms，终止腕转与抬升')
-        cycle_s = None if self.last_cycle is None else began-self.last_cycle
-        self.last_cycle = began
-        rows = self.io.read()
-        read_s = time.monotonic()-began
-        record = dict(kind='sample', phase=self.phase, monotonic_s=began,
-                      timestamp_utc=datetime.now(timezone.utc).isoformat(),
-                      targets=dict(self.targets), rows=rows, cycle_s=cycle_s, read_s=read_s,
-                      previous_send_s=self.last_send_s, communication_timing=getattr(self.io,'last_read_timing',{}),
-                      safety_state=self.safety.state.value, contact=self.contact_info,
-                      external=self.external.read(time.monotonic()))
-        # 保留触发故障的完整回读，不能先抛异常而丢失证据。
-        self.log.write(json.dumps(record, ensure_ascii=False)+'\n')
-        if read_s > .3:
-            raise Fault('communication', '本轮完整回读超过300 ms')
-        self.monitor.check(rows, self.targets, time.monotonic())
-        self.feedback_at = began
-        if self.c:
-            if self.held:
-                for i in PAIR:
-                    limit = (self.calibration or {}).get('motors',{}).get(str(i),{}).get('max_force_n')
-                    if limit is not None:
-                        force = record['external'].get('grip_force_n')
-                        if force is None or force >= limit:
-                            raise Fault('grip_force', '已启用测力保护，但测力不可用或达到上限')
-                    current = abs(current_a(self.io.initial_rows[i]['model'], rows[i]['current_raw']))
-                    band = self.hold_bands[i]
-                    if current < band['min_a']:
-                        self.low_since[i] = self.low_since.get(i, began)
-                        if began-self.low_since[i] >= .5:
-                            raise Fault('grip_loss', f'ID{i}保持电流持续低于实际接触/标定保持下限')
-                    else:
-                        self.low_since.pop(i, None)
-                    if abs(rows[i]['position']-self.grip_positions[i]) > 8:
-                        raise Fault('grip_loss', f'ID{i}夹爪位置漂移超过8 tick')
-                    if current > band['max_a']:
-                        raise Fault('grip_overload', f'ID{i}超过稳定夹持工作区间')
-        if began-self.last_telemetry >= .2:
-            self.events.put(dict(kind='telemetry', rows=rows, targets=dict(self.targets),
-                                 safety_state=self.safety.state.value, feedback_valid=True,
-                                 external=record['external'], sync=self.sync, contact=self.contact_info,hold_bands=self.hold_bands))
-            self.last_telemetry = began
-        self.rows = rows
-        self.stop.wait(max(0., PERIOD-(time.monotonic()-began)))
-        return rows
-
-    def tick(self):
-        rows = self._read_tick()
-        if self.pause.is_set():
-            started = time.monotonic()
-            previous = dict(self.targets)
-            state = self.safety.state
-            self.safety.transition(SafetyState.PAUSED, '人工普通暂停', healthy=True)
-            held = {i: rows[i]['position'] for i in IDS}
-            if self.held:
-                held.update({i: previous[i] for i in PAIR})  # 有限夹持预紧不继续加紧。
-            self.send(held)  # 取消设备尚未走完的关节目标；不是继续推进路径。
-            self.emit('paused', text='普通暂停：已取消剩余关节目标，继续全身监测；确认后恢复或结束卸力')
-            while self.pause.is_set():
-                rows = self._read_tick()
-                if time.monotonic()-started > (self.c.hold_timeout_s if self.c else 120.):
-                    raise Fault('hold_timeout', '普通暂停超过允许保持时间，按原保护流程退出')
-            self.paused_seconds += time.monotonic()-started
-            self.safety.transition(state, '人工恢复', healthy=True)
-            # 原目标只允许在仍然相近时恢复；不将长时间漂移补成突然追赶。
-            if any(abs(previous[i]-rows[i]['position']) > 12 for i in IDS):
-                raise Fault('resume_distance', '暂停后目标距离超过12 tick，不能自动恢复')
-            self.send(previous)
-            self.emit('resumed', text='恢复原有受限目标，不补走暂停时间')
-        return rows
-
-    def gate(self, text, command='continue'):
-        # 清掉上一阶段双击，避免跨越尚未显示的确认。
-        while not self.commands.empty():
-            self.commands.get_nowait()
-        self.emit('waiting', text=text, command=command)
-        began = self.active_time()
+    def gate(self, text, *actions):
+        self.state(text, actions or ('确认',))
         while True:
-            self.tick()
-            if self.active_time()-began > (self.c.hold_timeout_s if self.c else 120.):
-                raise Fault('hold_timeout', '人工等待超过120秒/配置保持时间，停止任务')
+            self.cycle()
             try:
-                name, value = self.commands.get_nowait()
+                token, cmd = self.commands.get_nowait()
             except queue.Empty:
                 continue
-            if name == command:
-                self.emit('notice', text='已收到本阶段确认')
-                return value
+            if token == self.serial and cmd in (actions or ('确认',)):
+                self.emit('decision', text=f'{text} → {cmd}')
+                self.serial += 1
+                return cmd
 
-    def move(self, name, samples, speed=5.):
-        """执行预检后的关节采样路径，所有轴共同按最差回读冻结进度。"""
-        self.phase = name
-        self.emit('notice', text=name)
-        start = dict(self.targets)
-        knots = [encode(self.model, q, start) for q in samples]
-        # 包含相邻变化的总行程，不能只按端点计算速度。
-        variation = max(sum(abs(b[i]-a[i]) for a, b in zip(knots, knots[1:]))
-                        for i in init.IDS)*TICK_DEG
-        duration = max(2., 1.875*variation/speed)
-        elapsed, stable = 0., 0
-        deadline = self.active_time()+duration*4+20
-        while True:
-            rows = self.tick()
-            if self.active_time() > deadline:
-                raise RuntimeError(name+'跟随超时')
-            error = max(abs(rows[i]['position']-self.targets[i]) for i in IDS)
-            if elapsed >= duration:
-                stable = stable+1 if error <= 8 and all(abs(r['velocity']) <= 1 for r in rows.values()) else 0
-                if stable >= 3:
-                    return
-            if error > 12:
-                continue
-            elapsed = min(duration, elapsed+PERIOD)
-            u = elapsed/duration
-            s = u**3*(10-15*u+6*u*u)*(len(samples)-1)
-            index = min(int(s), len(samples)-2)
-            q = samples[index]+(samples[index+1]-samples[index])*(s-index)
-            self.send(encode(self.model, q, start))
+    def begin_phase(self, number, prompt):
+        """分步仅允许启动下一段。自动执行仅略过启动步骤，保留实物确认。"""
+        self.phase = number
+        if number == 1:
+            options = (STEPS[0],) if self.cfg.calibrate else (STEPS[0], '自动执行')
+            self.automatic = self.gate(prompt, *options) == '自动执行'
+        elif not self.automatic:
+            self.gate(prompt, STEPS[number-1])
 
-    def move_claws(self, end):
-        self.phase = '空载调整开口及张爪'
-        start = dict(self.targets)
-        duration = max(2., 1.875*max(abs(end[i]-start[i]) for i in PAIR)*TICK_DEG/2.)
-        elapsed, stable = 0., 0
-        deadline = self.active_time()+duration*3+15
+    def sample(self):
+        return dict(ma=[round(self.rows[i]['current_raw']*CURRENT_UNIT_MA, 3) for i in PAIR],
+                    speed=[self.rows[i]['velocity'] for i in PAIR],
+                    position=[self.actual[i] for i in PAIR], opening=self.opening)
+
+    def feedback(self, *, descending=False, axis_wait=False):
+        self.rows = self.io.read()
+        now = time.monotonic()
+        dt, self.last = now-self.last, now
+        good = self.guard.observe(now, dt)
+        self.actual = {i: r['position'] for i, r in self.rows.items()}
+        self.opening = sum(self.actual[i]-self.initial[i] for i in PAIR)*TICK_DEG
+        # 只对 L2 动态开度使用本次目标作为相位参考。
+        anchors = dict(self.initial)
+        anchors.update({i: self.targets[i] for i in PAIR})
+        phase = jaw_phase(self.targets, self.actual)
+        try:
+            check_feedback(self.rows, self.targets, anchors, operating_modes=MODES)
+        except RuntimeError as exc:
+            if phase > JAW_PHASE_LIMIT:
+                # 公共检查先于常规采样，单独保留触发保护的这一帧。
+                self.emit('jaw_fault', stage=self.stage, phase_ticks=phase,
+                          targets=[self.targets[i] for i in PAIR], **self.sample())
+                raise RuntimeError(f'{exc}。L2 开合误差 {phase}/{JAW_PHASE_LIMIT} tick，'
+                                   +self.jaw_errors()) from exc
+            raise
+        for i, r in self.rows.items():
+            lo, hi = init.initialization_bounds(i, self.io.initial_rows[i])
+            if not lo <= r['position'] <= hi or r['profile_velocity'] != self.io.current_profiles[i]:
+                raise RuntimeError(f'ID{i} 位置越限或速度配置发生变化')
+            if r['device_goal'] != self.targets[i]:
+                raise RuntimeError(f'ID{i} 目标寄存器与已发指令不一致')
+        max_open = 0. if self.home_only else self.cfg.opening
+        if not -JAW_PHASE_LIMIT*TICK_DEG <= self.opening <= max_open+JAW_PHASE_LIMIT*TICK_DEG:
+            raise RuntimeError('L2 实测开度越界')
+        data = {}
+        if self.plan:
+            body, world, margin, residual, tilt = self.plan.estimate(self.actual)
+            self.tilt = tilt
+            self.height = float(world[1, 2])
+            self.axis_error = np.array([self.cfg.x, self.cfg.y])-world[1, :2]
+            self.radial = radial = float(np.linalg.norm(self.axis_error))
+            if self.turn_zero is not None:
+                zero, start = self.turn_zero
+                self.turn = (self.actual[WRIST]-zero)*TICK_DEG*(1 if self.cfg.clockwise else -1)
+                self.rise = self.height-start
+                self.sync = self.rise-self.cfg.pitch*self.turn/360.
+            data = dict(body=body.tolist(), margin=margin, residual=residual, tilt=tilt,
+                        radial=radial, height=self.height, turn=self.turn, rise=self.rise,
+                        axis_error=self.axis_error.tolist(), shift=self.shift.tolist(),
+                        trim_steps=self.trim_steps, trim_used=self.trim_used,
+                        sync=self.sync, cable=self.cfg.cable(self.actual[WRIST]))
+            if not self.stopped:
+                if not all(map(math.isfinite, (radial, margin, residual, tilt, self.height, self.sync))):
+                    raise Halt('支撑或对轴回算无效')
+                if residual > 4 or (self.lifted and margin < MIN_MARGIN):
+                    raise Halt('支撑腿位移不一致或重心裕量不足')
+                if self.axial_active and (tilt > 1 or abs(self.sync) > SYNC_ERROR
+                                          or (radial > AXIS_LIMIT_MM and not descending)):
+                    self.emit('notice', text=f'轴偏 {radial:.3f} / {AXIS_LIMIT_MM:g} mm，倾角 {tilt:.3f} / 1°，'
+                              f'同步误差 {abs(self.sync):.3f} / {SYNC_ERROR:g} mm（回算 / 上限）')
+                    raise Halt('轴线、倾角或旋转升降同步误差超限')
+                if self.axial_active and self.height < self.plan.low-SYNC_ERROR:
+                    raise Halt('轮心回算高度过低，检查爪尖离地间隙')
+                if self.gripping:
+                    lo, hi = self.plan.cal['window']
+                    weak = any(abs(m) < s['hold_threshold'] for m, s in zip(
+                        self.sample()['ma'], self.plan.cal['sides']))
+                    self.loss = self.loss+1 if weak else 0
+                    if self.loss >= CONTACT_SAMPLES or not lo <= self.opening <= hi:
+                        raise Halt('夹持电流下降或开度漂移，疑似夹持丢失')
+        waiting = False
+        if self.jaw_follow is not None:
+            try:
+                self.jaw_follow.observe(phase, dt if good and not self.pause.is_set() else 0.)
+            except Halt:
+                self.emit('notice', text=self.jaw_errors())
+                raise
+            waiting = self.jaw_follow.scale == 0
+            data.update(jaw_phase=phase, jaw_scale=self.jaw_follow.scale,
+                        jaw_ready=self.jaw_follow.ready, jaw_wait_s=self.jaw_follow.waited)
+        joints = joint_diagnostics(self.rows, self.targets)
+        self.joints.record(joints, now, self.stage, self.elapsed, axis_wait or self.pause.is_set(), not good or waiting)
+        self.emit('sample', stage=self.stage, **self.sample(), **data)
+        self.emit('live', joints=joints, opening=self.opening, read_time=now,
+                  target_opening=sum(self.targets[i]-self.initial[i] for i in PAIR)*TICK_DEG, **data)
+        return dt if good else 0.
+
+    def jaw_errors(self):
+        return '，'.join(f'ID{i} 目标 {self.targets[i]} / 实测 {self.actual[i]} / '
+                         f'误差 {self.targets[i]-self.actual[i]:+d} tick' for i in PAIR)
+
+    def read_cycle(self, *, fast=False, descending=False, axis_wait=False):
+        due = self.read_started+FAST_PERIOD if fast else self.last+PERIOD
+        self.quit.wait(max(0., due-time.monotonic()))
+        if self.is_set():
+            raise InterruptedError('结束或界面心跳丢失')
+        if self.abort.is_set() and not self.stopped:
+            raise Halt('人工停止')
+        self.read_started = time.monotonic()
+        return self.feedback(descending=descending, axis_wait=axis_wait)
+
+    def wait_for_axis(self):
+        """只保持已发送目标。不改变轨迹时间，旧的继续请求不能跨越异常帧。"""
+        count = 0
+        self.serial += 1
+        self.emit('axis_wait', serial=self.serial, count=count, radial=self.radial, stage=self.stage)
         while True:
-            rows = self.tick()
-            if self.active_time() > deadline:
-                raise RuntimeError('张爪超时')
-            error = max(abs(rows[i]['position']-self.targets[i]) for i in IDS)
-            if elapsed >= duration:
-                stable = stable+1 if error <= 8 and all(abs(rows[i]['velocity']) <= 1 for i in PAIR) else 0
-                if stable >= 3:
-                    return
-            if error > 12:
+            requested = False
+            if count == AXIS_READY_SAMPLES:
+                try:
+                    requested = self.commands.get_nowait() == (self.serial, '低速继续')
+                except queue.Empty:
+                    pass
+            # 必须在收到请求之后重新组读。倾角、离地高度、电流、通信等仍按原规则中止。
+            dt = self.read_cycle(descending=True, axis_wait=True)
+            valid = dt > 0 and axis_settled(self.radial, self.rows, self.targets)
+            if requested and valid and not self.abort.is_set() and not self.is_set():
+                self.pause.clear()
+                self.serial += 1
+                self.emit('axis_resume', stage=self.stage, elapsed=self.elapsed,
+                          radial=self.radial, scale=RESUME_SCALE)
+                return
+            new_count = min(count+1, AXIS_READY_SAMPLES) if valid else 0
+            if new_count != count:
+                count = new_count
+                self.serial += 1
+                self.emit('axis_wait', serial=self.serial, count=count, radial=self.radial, stage=self.stage)
+
+    def cycle(self, *, moving=False, precise=False, descending=False):
+        """加快档只在动作及采样时按组读起点计时。慢帧、暂停和延迟恢复不补跑。"""
+        while True:
+            fast = moving and self.fast and not self.pause.is_set()
+            dt = self.read_cycle(fast=fast, descending=descending)
+            if descending and self.radial > AXIS_LIMIT_MM:
+                self.wait_for_axis()
+                return None  # 恢复确认帧不推进轨迹
+            if dt and (not self.pause.is_set() or self.stopped):
+                return min(dt, FAST_PERIOD if fast and not precise else PERIOD)
+
+    def send(self, targets):
+        self.plan.check_ticks(targets)
+        if self.is_set():
+            raise InterruptedError('结束')
+        if self.abort.is_set():
+            raise Halt('人工停止')
+        if self.pause.is_set():
+            return False
+        if self.jaw_follow is not None and not self.jaw_follow.permits(targets, self.actual):
+            return False
+        self.io.send(targets)
+        self.targets = dict(targets)
+        return True
+
+    def move(self, name, duration, sample, collect=None, *, precise=False, descending=False,
+             trim_height=None, lateral=False, progress=smooth, jaws=False):
+        self.state(name, jaws=jaws)
+        stable = 0
+        lag = 0.
+        scale = 1.
+        trigger = 0
+        original_track = self.plan.track
+        require(sample(0.) == self.targets, name+' 与前段目标不连续')
+        while stable < 3:
+            dt = self.cycle(moving=True, precise=precise or collect is not None, descending=descending)
+            if dt is None:
+                stable, lag, scale, trigger = 0, 0., min(scale, RESUME_SCALE), 0
                 continue
-            elapsed = min(duration, elapsed+PERIOD)
-            u = elapsed/duration
-            blend = u**3*(10-15*u+6*u*u)
-            targets = dict(start)
-            targets.update({i: round(start[i]+(end[i]-start[i])*blend) for i in PAIR})
-            self.send(targets)
+            jaw_scale = self.jaw_follow.scale if jaws else 1.
+            if not jaw_scale:
+                stable = 0
+                continue
+            if lateral and self.height < self.clear_height:
+                raise Halt('横移时轮心回算高度不足，停止补偿')
+            if trim_height is not None:
+                height = trim_height(progress(self.elapsed/duration))
+                clear = min(height, self.height) >= self.clear_height+SYNC_ERROR
+                trigger = trigger+1 if clear and self.radial >= TRIM_TRIGGER else 0
+                if trigger >= 3:
+                    saved = self.elapsed
+                    self.correct_axis(height)
+                    self.state(name)
+                    self.elapsed = saved
+                    stable, lag, trigger = 0, 0., 0
+                    scale = min(scale, RESUME_SCALE, original_track.duration/self.plan.track.duration)
+                    self.emit('notice', text='轴偏已复核，保留补偿量，当前段低速下降')
+                    continue
+            worst = max(IDS, key=lambda i: abs(self.actual[i]-self.targets[i]))
+            error = abs(self.actual[worst]-self.targets[worst])
+            blocked_goal = None
+            if collect is not None and self.elapsed > 0:
+                collect.append(self.sample())
+            if self.elapsed >= duration:
+                stable = stable+1 if error <= ARRIVAL_TICKS and all(
+                    not row['velocity'] for row in self.rows.values()) else 0
+            elif error <= ARRIVAL_TICKS:
+                t = min(duration, self.elapsed+dt*scale*jaw_scale)
+                goal = sample(progress(t/duration))
+                lead = max(IDS, key=lambda i: abs(self.actual[i]-goal[i]))
+                if abs(self.actual[lead]-goal[lead]) > ARRIVAL_TICKS:
+                    worst, blocked_goal = lead, goal[lead]
+                elif self.send(goal):
+                    self.elapsed = t
+                    lag = 0.
+                    continue
+            lag += dt
+            if lag > 6 and stable < 3:
+                reason = '跟随超时'
+                if blocked_goal is not None:
+                    reason = '下一步目标超前，等待超时'
+                elif self.elapsed >= duration and error <= ARRIVAL_TICKS:
+                    reason = '未连续三轮停稳'
+                    if not stable:
+                        worst = max(IDS, key=lambda i: abs(self.rows[i]['velocity']))
+                leg, side, joint = JOINT_NAMES[worst]
+                target = self.targets[worst] if blocked_goal is None else blocked_goal
+                actual = self.actual[worst]
+                label = '目标' if blocked_goal is None else '下一目标（未发送）'
+                self.emit('notice', text=(
+                    f'{side}腿 {leg} {joint}（ID{worst}）  {label} {target}，实测 {actual}，'
+                    f'误差 {target-actual:+d} tick（要求 ≤{ARRIVAL_TICKS} tick），'
+                    f'速度读数 {self.rows[worst]["velocity"]}'))
+                raise Halt(f'{name} {reason}')
+
+    def follow(self, path, reverse=False, wrist=None):
+        def sample(u):
+            ticks = path.at(1-u if reverse else u)
+            if wrist is not None:
+                ticks[WRIST] = wrist
+            return ticks
+        duration, progress = travel_timing(path.duration, self.fast and path is not self.plan.trial)
+        self.move(('④ 返回 · ' if reverse else '① ')+path.name, duration, sample, progress=progress)
+
+    def single(self, name, changes, collect=None):
+        before = dict(self.targets)
+        delta = {i: t-before[i] for i, t in changes.items()}
+        travel = max(map(abs, delta.values()))*TICK_DEG
+        progress = smooth
+        if self.fast and set(delta) == set(PAIR) and travel >= 3.:
+            # 仅长行程使用匀速段。低位松爪和空载标定仍按原低速峰值。
+            free = (self.command_height == HIGH and self.height >= self.clear_height
+                    and collect is None and not self.gripping)
+            speed = self.plan.free_jaw_speed if free else min(self.plan.rates[IDS.index(i)] for i in PAIR)
+            progress = jaw_progress
+            duration = travel/(speed*(1.-JAW_RAMP))
+        else:
+            duration = max(.6, max(abs(v)*TICK_DEG*SMOOTH_PEAK/self.plan.rates[IDS.index(i)]
+                                    for i, v in delta.items()))
+            if self.fast and set(delta) == {WRIST} and not self.gripping and self.command_height == HIGH:
+                duration, progress = travel_timing(duration, self.height >= self.clear_height)
+        def sample(u):
+            return {**before, **{i: before[i]+round(v*u) for i, v in delta.items()}}
+        self.move(name, duration, sample, collect, precise=self.command_height < HIGH,
+                  progress=progress, jaws=set(delta) == set(PAIR))
+
+    def jaws(self, ticks):
+        return {i: self.initial[i]+ticks for i in PAIR}
+
+    @property
+    def clear_height(self):
+        return self.cfg.top+self.plan.radius+self.cfg.clearance
+
+    def settled_axis_error(self):
+        """冻结下降，取连续停稳帧的有符号中值，摩擦或量化抖动不直接变成指令。"""
+        values = []
+        elapsed = 0.
+        while len(values) < AXIS_READY_SAMPLES:
+            dt = self.read_cycle(descending=True)
+            if self.radial > AXIS_LIMIT_MM:
+                self.wait_for_axis()
+                values.clear()
+                continue
+            if self.pause.is_set() or not dt:
+                values.clear()
+                continue
+            elapsed += dt
+            if elapsed > 6:
+                raise Halt('轴偏补偿等待停稳超时')
+            if not axis_settled(self.radial, self.rows, self.targets):
+                values.clear()
+                continue
+            values.append(self.axis_error)
+        return np.median(values, axis=0)
+
+    def shift_support(self, height, shift, track, *, restoring=False):
+        """原地平移三条支撑腿的机身端，L2 和全部轮爪、J4 目标保持不动。"""
+        before = dict(self.targets)
+        jaws = {i: before[i] for i in PAIR}
+        target = self.plan.axial(height, before[WRIST], jaws, track=track)
+        require(all(target[i] == before[i] for i in IDS if i not in SUPPORT_JOINTS),
+                '补偿目标会改变非支撑关节，禁止横移')
+        delta = {i: target[i]-before[i] for i in SUPPORT_JOINTS}
+        require(any(delta.values()), '补偿量小于编码器分辨率')
+        initial = self.shift.copy()
+        length = float(np.linalg.norm(shift-initial))
+        duration = SMOOTH_PEAK*max(length/TRIM_SPEED, max(
+            abs(v)*TICK_DEG/self.plan.rates[IDS.index(i)] for i, v in delta.items()))
+
+        def sample(u):
+            ticks = {**before, **{i: before[i]+round(u*v) for i, v in delta.items()}}
+            self.plan.check_axial(ticks, height, initial+u*(shift-initial))
+            return ticks
+
+        # 先核对量化过渡，再逐帧检查实际下发的中间目标。
+        for u in np.linspace(0., 1., 2*max(map(abs, delta.values()))+1):
+            sample(u)
+        label = '④ 高位平滑撤销水平补偿' if restoring else f'② 轴偏自动补偿 · 第 {self.trim_steps+1} 次'
+        self.move(label, duration, sample, precise=True, descending=not restoring, lateral=True)
+        self.plan.track = track
+        self.shift = shift
+        if not restoring:
+            self.trim_steps += 1
+            self.trim_used += length
+        self.emit('trim', stage=label, shift=shift.tolist(), trim_steps=self.trim_steps,
+                  trim_used=self.trim_used, height=height, restoring=restoring)
+
+    def correct_axis(self, height):
+        self.state('② 保持下降高度，复核轴偏')
+        error = self.settled_axis_error()
+        distance = float(np.linalg.norm(error))
+        if distance < TRIM_TRIGGER:
+            return
+        while distance > TRIM_GOAL:
+            step = trim_increment(error, self.trim_used, self.trim_steps)
+            shift = self.shift+step
+            self.state('② 正在预检补偿后的升降和撤离路径')
+            track = self.checked_compute(lambda: self.plan.axial_track(shift), descending=True)
+            # 解算期间始终组读；移动前拒绝已失效的方向或没有净空的目标。
+            fresh = self.settled_axis_error()
+            baseline = float(np.linalg.norm(fresh))
+            if baseline <= TRIM_GOAL:
+                return
+            require(min(height, self.height) >= self.clear_height+SYNC_ERROR,
+                    '杆顶净空不足，禁止水平补偿')
+            require(np.linalg.norm(fresh-step) < baseline and np.linalg.norm(fresh-error) < TRIM_STEP,
+                    '补偿方向或幅值已变化，请检查支撑和对中')
+            self.shift_support(height, shift, track)
+            error = self.settled_axis_error()
+            distance = float(np.linalg.norm(error))
+            self.emit('notice', text=f'第 {self.trim_steps} 次补偿，轴偏 {baseline:.3f} → {distance:.3f} mm')
+            if distance >= baseline:
+                raise Halt('补偿后轴偏未减小，禁止继续补偿，请检查支撑、滑移和实物对中')
+
+    def vertical(self, name, end, turn=False):
+        start = self.command_height
+        wrist = self.targets[WRIST]
+        jaws = {i: self.targets[i] for i in PAIR}
+        delta = self.plan.end-wrist if turn else 0
+        duration = max(.6, abs(end-start)/(HIGH-self.plan.low)*self.plan.track.duration,
+                       abs(delta)*TICK_DEG*SMOOTH_PEAK/self.plan.speed if turn else 0.)
+        if self.plan.low_mode and min(start, end) < NORMAL_LOW:
+            duration = max(duration, SMOOTH_PEAK*abs(end-start)/2.)  # 低位峰值不超过 2 mm/s
+        def sample(u):
+            return self.plan.axial(start+(end-start)*u, wrist+round(delta*u), jaws)
+        descending = (self.phase == 2 and self.axial_active and end < start and not turn
+                      and not self.gripping and self.turn_zero is None
+                      and jaws == self.jaws(self.plan.open_ticks))
+        # 仅整段张爪下降或撤离使用匀速段，所有点动及带载同步拧转保留原曲线。
+        travel = (self.fast and not turn and not self.gripping and abs(end-start) > 10.
+                  and jaws == self.jaws(self.plan.open_ticks))
+        duration, progress = travel_timing(duration, travel)
+        self.move(name, duration, sample, precise=True, descending=descending, progress=progress,
+                  trim_height=(lambda u: start+(end-start)*u) if descending and self.cfg.auto_trim else None)
+        self.command_height = end
+        if abs(self.height-end) > SYNC_ERROR:
+            raise Halt(name+' 轮心高度未到位')
+
+    def samples(self, count):
+        values = []
+        for _ in range(count):
+            self.cycle(moving=True, precise=True)
+            values.append(self.sample())
+        return values
+
+    def measure(self):
+        """仅在开爪、螺杆上方净空满足时空载采样。每次试夹单独人工点动。"""
+        self.gate('② 确认爪下方空载且无干涉，采集静止与空载收爪电流', '空载采集')
+        empty = dict(rest=self.samples(12), motion=[])
+        self.single('② 空载低速收爪', self.jaws(0), empty['motion'])
+        self.single('② 重新张开', self.jaws(self.plan.open_ticks))
+        self.gate('② 确认中心孔与螺杆同轴，爪口跨过两端凸臂，台阶能避开横臂后再下降')
+        self.vertical('② 下降至杆顶上方等候点动' if self.plan.low_mode else '② 下降至试夹候选高度',
+                      self.plan.height)
+        trials, last_step, history = [], [], [0]
+        while len(trials) < 2:
+            opened = all(self.targets[i] == self.initial[i]+self.plan.open_ticks for i in PAIR)
+            jogs = jog_targets(self.command_height, self.plan.low, self.plan.max_height,
+                               self.plan.low_mode) if opened else {}
+            can_grip = not self.plan.low_mode or self.command_height <= self.cfg.z+self.plan.radius
+            jaw_actions = jaw_jog_actions(self.plan.open_ticks, history) if can_grip else {}
+            choices = list(jaw_actions)
+            if opened:
+                choices.extend(jogs)
+                choices.append('放弃并撤离')
+            else:
+                choices.append('重新张开')
+                if len(last_step) >= CONTACT_SAMPLES:
+                    choices.append('记录接触')
+            prompt = (f'② 第 {len(trials)+1} 次试夹，轮心目标 {self.command_height:.1f} mm，'
+                      f'下限 {self.plan.low:g} mm。')
+            if opened:
+                if '下移 1 mm' not in jogs:
+                    prompt += '已到下限，够不到请撤离。'
+                elif self.plan.low_mode and '下移 5 mm' not in jogs:
+                    prompt += '接近下限，仅可下移 1 mm，请先看爪尖间隙。'
+                else:
+                    prompt += '先观察爪尖和横臂间隙，再点动。'
+            elif last_step:
+                prompt += '确认台阶贴合、两端夹稳且未顶住横臂后记录。'
+            else:
+                prompt += '已张爪，请重新点动收爪后再记录接触。'
+            cmd = self.gate(prompt, *choices)
+            if cmd == '放弃并撤离':
+                self.emit('notice', text='本次未保存标定，保持张爪等待撤离')
+                return
+            if cmd in jogs:
+                self.vertical(f'② 开爪微调 · {cmd} 至 {jogs[cmd]:g} mm', jogs[cmd])
+                history = [0]
+                last_step = []
+            elif cmd == '重新张开':
+                self.single('② 张开', self.jaws(self.plan.open_ticks))
+                history = [0]
+                last_step = []
+            elif cmd in jaw_actions:
+                index = jaw_actions[cmd]
+                closing = index > history[-1]
+                ticks = jaw_jog_ticks(self.plan.open_ticks, index)
+                last_step = []
+                self.single(f'② {cmd}', self.jaws(ticks), last_step if closing else None)
+                if cmd.startswith('撤回'):
+                    history.pop()
+                else:
+                    history.append(index)
+            elif cmd == '记录接触':
+                self.state('② 记录接触及保持电流')
+                trials.append(dict(height=self.height, command_height=self.command_height,
+                                   targets=[self.targets[i] for i in PAIR],
+                                   position=[self.actual[i] for i in PAIR],
+                                   radial=self.radial, tilt=self.tilt,
+                                   opening=self.opening, approach=last_step,
+                                   onset=last_step[-CONTACT_SAMPLES:], hold=self.samples(12)))
+                self.emit('trial', number=len(trials), trial=trials[-1])
+                self.single('② 释放样件', self.jaws(self.plan.open_ticks))
+                history = [0]
+                last_step = []
+        try:
+            result = calibrate(empty, trials, self.cfg)
+        except ValueError as exc:
+            self.emit('rejected', text=str(exc), empty=empty, trials=trials)
+            # 同一工件的新样本与空载重叠时，旧结果不可再用于自动夹持。
+            if CALIBRATION.exists():
+                old = json.loads(CALIBRATION.read_text(encoding='utf-8'))
+                if old.get('signature') == self.plan.signature:
+                    self.save_calibration(dict(old, result=None, rejection=str(exc)))
+            self.gate(f'标定不通过，{exc}。当前已张爪，请确认撤离', '撤离')
+            return
+        data = dict(signature=self.plan.signature, empty=empty, trials=trials, result=result,
+                    wrist_phase=(self.plan.align-self.initial[WRIST]) % 4096,
+                    settings={k: v for k, v in asdict(self.cfg).items()
+                              if k not in ('pitch', 'turns', 'speed', 'remaining', 'clockwise', 'calibrate')})
+        msg = '，'.join(f'ID{s["id"]} 接触 {s["threshold"]:.2f}、保持 {s["hold_threshold"]:.2f} mA'
+                       for s in result['sides'])
+        self.gate(f'实测 {msg}，偏距 {result["offset"]:.1f} mm。保存后撤回，本轮不拧转', '保存标定')
+        self.save_calibration(data)
+        self.emit('calibration', result=result, text=f'已保存 {msg}')
+
+    @staticmethod
+    def save_calibration(data):
+        tmp = CALIBRATION.with_suffix('.json.tmp')
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
+        tmp.replace(CALIBRATION)
 
     def grip(self):
-        self.phase = '采集张爪静止电流基线'
-        samples = {i: [] for i in PAIR}
-        until = time.monotonic()+1.
-        while time.monotonic() < until:
-            rows = self.tick()
-            for i in PAIR:
-                samples[i].append(abs(rows[i]['current_raw'])*CURRENT_UNIT)
-        start = {i: rows[i]['position'] for i in PAIR}
-        detectors = {i: ContactDetector(start[i], self.closed[i], float(np.mean(samples[i])),
-                                        float(np.std(samples[i])), threshold, motor_id=i,
-                                        dynamic=DynamicBaseline(self.calibration) if self.calibration else None,
-                                        delta_a=(self.calibration['motors'][str(i)]['contact_delta_a']
-                                                 if not self.c.trial_mode else self.c.contact_delta_a),
-                                        duration_s=self.c.contact_duration_s, stall_ticks=self.c.contact_stall_ticks,
-                                        require_dynamic=not self.c.trial_mode)
-                     for i, threshold in zip(PAIR, self.c.contacts)}
-        for i, ceiling in zip(PAIR, self.c.ceilings):
-            if detectors[i].threshold >= ceiling:
-                raise RuntimeError(f'ID{i}空载基线已使接触判据达到中止电流，请重标定')
-        self.emit('contact_baseline', detectors={i: dict(threshold=d.threshold,
-                  baseline=float(np.mean(samples[i]))) for i, d in detectors.items()})
-        self.phase = '低速闭合：分别检测两侧接触'
-        detected, first = set(), None
-        goals = {i: float(self.targets[i]) for i in PAIR}
-        deadline = self.active_time()+self.c.opening_deg/2+20
-        while len(detected) < 2:
-            rows = self.tick()
-            now = time.monotonic()
-            if self.active_time() > deadline or (first is not None and now-first > self.c.single_contact_timeout_s):
-                raise RuntimeError('合爪超时或单侧受阻超过4秒，不能确认为双侧夹持')
-            target = dict(self.targets)
-            for i in PAIR:
-                if i in detected:
-                    if abs(rows[i]['position']-self.contact_info[i]['position_tick']) > 8:
-                        raise Fault('grip_loss', '先接触侧在另一侧接近期间发生位置漂移')
-                    continue
-                if rows[i]['position']-self.closed[i] <= 12:
-                    raise RuntimeError(f'ID{i}接近空爪闭合终点，未识别有效接触')
-                contact = detectors[i].update(now, rows[i], self.targets[i])
-                if detectors[i].threshold >= self.c.ceilings[PAIR.index(i)]:
-                    raise Fault('calibration_coverage', f'ID{i}动态接触阈值达到中止电流，不能自动增大')
-                self.contact_info[i] = dict(detected=contact, effective_threshold_a=detectors[i].threshold,
-                    baseline_source=detectors[i].source, position_tick=rows[i]['position'],
-                    current_a=current_a(self.io.initial_rows[i]['model'],rows[i]['current_raw']),
-                    contact_monotonic_s=now if contact else None)
-                if contact:
-                    detected.add(i)
-                    first = now if first is None else first
-                    self.emit('notice', text=f'ID{i}持续电流上升且位置停滞；停止该侧继续闭合')
-                    continue
-                # 最多领先实测12 tick，防止堵转时不断累加更深的闭合目标。
-                goals[i] = max(float(self.closed[i]), float(rows[i]['position']-12),
-                               goals[i]-2.*PERIOD/TICK_DEG)
-                target[i] = round(goals[i])
-            self.send(target)
-        self.grip_positions = {i: rows[i]['position'] for i in PAIR}
-        self.low_since = {}
-        self.hold_bands = {i: (dict(min_a=max(0.,detectors[i].threshold-self.c.contact_delta_a/2),
-                                   max_a=self.c.ceilings[PAIR.index(i)], target_a=None,
-                                   source='restricted_trial_effective_threshold') if self.c.trial_mode else
-                              dict(min_a=self.calibration['motors'][str(i)]['hold_min_a'],
-                                   max_a=self.calibration['motors'][str(i)]['hold_max_a'],
-                                   target_a=self.calibration['motors'][str(i)]['hold_target_a'],
-                                   source='validated_calibration')) for i in PAIR}
-        self.emit('contact', positions=self.grip_positions, effective=self.contact_info,
-                  contact_time_difference_s=abs(self.contact_info[10]['contact_monotonic_s']-
-                                                self.contact_info[11]['contact_monotonic_s']),
-                  hold_bands=self.hold_bands,
-                  text='双侧接触检测完成，进入稳定夹持建立/验证阶段')
-        self.held = self.c.trial_mode
-        if self.c.trial_mode:
-            self.gate('未标定夹力：仅保持现有有限预紧，禁止自动加紧。人工确认受限试夹后进行稳定性检查')
-        self.establish_grip()
-        self.held = True
-        self.emit('grip_stable', hold_bands=self.hold_bands,
-                  text='夹持电流区间和位置稳定性检查通过；工件夹持状态仍需独立确认')
-
-    def establish_grip(self):
-        self.phase = '稳定夹持建立与验证'
-        stable_since, deadline, last_adjust = None, self.active_time()+10., -math.inf
-        first = dict(self.targets)
-        while True:
-            rows = self.tick()
-            now = time.monotonic()
-            if self.active_time() > deadline:
-                raise Fault('grip_unstable','夹持稳定性验证超时，未进入旋转')
-            stable, goals = True, dict(self.targets)
-            for i in PAIR:
-                band = self.hold_bands[i]
-                amps = abs(current_a(self.io.initial_rows[i]['model'],rows[i]['current_raw']))
-                if abs(rows[i]['position']-self.grip_positions[i]) > 8 or amps > band['max_a']:
-                    raise Fault('grip_unstable',f'ID{i}夹持建立期间位置漂移或负载超限')
-                stable = stable and band['min_a'] <= amps <= band['max_a'] and abs(rows[i]['velocity']) <= 1
-                if not self.c.trial_mode and amps < band['target_a'] and now-last_adjust >= .2:
-                    candidate = goals[i]-1
-                    if first[i]-candidate > 8 or rows[i]['position']-candidate > 12 or candidate <= self.closed[i]+12:
-                        raise Fault('grip_budget','达到已验证夹持建立的软件行程预算，拒绝持续加紧')
-                    goals[i] = candidate
-            if goals != self.targets:
-                self.send(goals)
-                last_adjust = now
-                stable = False
-            if stable:
-                stable_since = now if stable_since is None else stable_since
-                if now-stable_since >= self.c.grip_stable_s:
-                    return
+        self.state('② 低速收爪，分别检测两侧接触', jaws=True)
+        windows = [[], []]
+        contact = [False, False]
+        lo, hi = self.plan.cal['window']
+        elapsed = progress = 0.
+        # 每侧最多约 1°/s，检测到电流上升即冻结该侧，避免在消抖期间继续挤压。
+        while not all(contact):
+            dt = self.cycle(moving=True, precise=True)
+            elapsed += dt
+            if elapsed > self.cfg.opening+8 or self.opening < lo:
+                raise Halt('夹持超时或小于有效开度仍未双侧接触')
+            # 等待时仍逐帧判定接触和失夹，只冻结新目标，不积攒补发步数。
+            if self.jaw_follow.scale:
+                progress += dt*self.jaw_follow.scale/TICK_DEG
             else:
-                stable_since = None
+                progress = 0.
+            step = min(1, int(progress))
+            progress -= step
+            goal = dict(self.targets)
+            for k, i in enumerate(PAIR):
+                side = self.plan.cal['sides'][k]
+                ma = abs(self.rows[i]['current_raw'])*CURRENT_UNIT_MA
+                if contact[k]:
+                    if ma < side['hold_threshold'] or self.opening > hi:
+                        raise Halt(f'ID{i} 单侧夹持电流或开度异常')
+                elif ma >= side['threshold']:
+                    if self.opening > hi:
+                        raise Halt(f'ID{i} 在有效开度前提前受阻')
+                    windows[k].append((self.actual[i], self.rows[i]['velocity']))
+                    windows[k] = windows[k][-CONTACT_SAMPLES:]
+                    contact[k] = contact_window(*zip(*windows[k]))
+                else:
+                    windows[k].clear()
+                    if abs(goal[i]-self.actual[i]) <= 3:
+                        goal[i] -= step
+            if abs((goal[PAIR[0]]-self.initial[PAIR[0]])-(goal[PAIR[1]]-self.initial[PAIR[1]])) > 8:
+                raise Halt('单侧接触后补偿超过 8 tick')
+            if sum(goal[i]-self.initial[i] for i in PAIR)*TICK_DEG < lo:
+                raise Halt('收爪目标达到实测开度下界，未确认双侧接触')
+            self.send(goal)
+        self.gripping = True
+        self.gate('② 双侧接触。目视确认台阶已贴合缺口、无顶爪，再核对转向与剩余行程', '确认夹牢')
 
-    def prepare_reference(self, plan):
-        if self.reference is not None:
-            return
-        rows = self.tick()
-        baseline = {i:r['position'] for i,r in rows.items()}
-        base_q = self.model.angles(baseline)
-        axis = self.model.fk_pose(1,base_q[1])[:3,1]
-        if axis[2] > -math.cos(math.radians(1.)):
-            raise Fault('axis','夹持参考J4模型轴线偏离竖直超过1°')
-        feet = np.array([self.model.fk(k,base_q[k]) for k in SUPPORT])
-        maximum = thread_rise(self.c.total_angle_deg,self.c.lead_mm)
-        z = np.linspace(0.,maximum,max(81,math.ceil(self.c.total_angle_deg)+1))
-        rise = np.repeat(base_q[None],len(z),axis=0)
-        for n,k in enumerate(SUPPORT):
-            self.tick()
-            rise[:,k] = self.model.ik_path(k,feet[n]-np.column_stack((z*0,z*0,z)),
-                                          base_q[k],plan.lower[k],plan.upper[k])
-            if np.any(rise[:,k,:3] < plan.lower[k,:3]+2) or np.any(rise[:,k,:3] > plan.upper[k,:3]-2):
-                raise Fault('joint_margin',f'L{k+1}实际参考升程关节余量不足2°')
-        peak = 0.
-        for n,sample in enumerate(rise):
-            if n % 20 == 0:
-                self.tick()
-            quantized = self.model.angles(encode(self.model,sample,baseline))
-            shifts = feet-np.array([self.model.fk(k,quantized[k]) for k in SUPPORT])
-            peak=max(peak,float(np.max(np.linalg.norm(shifts-[0,0,z[n]],axis=1))))
-        if peak > self.c.sync_tolerance_mm:
-            raise Fault('quantization','接触后量化误差超过模型同步容差')
-        zero=baseline[WRIST]
-        end=zero+self.c.rotation_sign*round(self.c.total_angle_deg/TICK_DEG)
-        if not self.bounds(WRIST)[0] <= end <= self.bounds(WRIST)[1]:
-            raise Fault('wrist_limit','实际腕角参考的总行程超过设备限位')
-        self.reference=dict(zero=zero,feet=feet,baseline=baseline,base_q=base_q,
-            grip_origin=self.model.fk(1,base_q[1])+axis*self.c.grip_drop_mm,
-            targets=dict(self.targets),rise=rise,z=z,quantization_peak_mm=peak)
-        self.emit('thread_reference',zero_tick=zero,baseline=baseline,
-            grip_origin_mm=self.reference['grip_origin'].tolist(),quantization_peak_mm=peak,
-            segment_rise_mm=thread_rise(self.c.angle_deg,self.c.lead_mm),
-            micro_rise_below_model_error=thread_rise(self.c.angle_deg,self.c.lead_mm)<=peak,
-            text='建立一次原始螺纹参考；后续分段不清零角度或升程')
+    def execute(self):
+        p = self.plan
+        self.begin_phase(1, f'预检通过，后移 {-p.offset[0]:.1f} / 右移 {-p.offset[1]:.1f} mm，'
+                           f'裕量 {p.margin:.1f} mm。确认四足着地及外部防倾支撑后启动')
+        for path in p.prep:
+            self.follow(path)
+        self.gate('① 确认三腿支撑、重心和防倾装置，允许试抬 L2', '试抬')
+        self.lifted = True
+        self.follow(p.trial)
+        self.gate('① 已试抬，确认平稳且摆动区无干涉')
+        self.follow(p.lift)
+        self.follow(p.swing)
+        self.command_height = HIGH
+        self.axial_active = True
+        if self.height < self.cfg.top+self.cfg.clearance+p.radius:
+            raise Halt('回算高度未满足杆顶净空')
+        self.single('① 对准十字螺母的两个相对凸臂', {WRIST: p.align})
+        self.single('① 张开轮爪', self.jaws(p.open_ticks))
+        if self.cfg.calibrate:
+            self.begin_phase(2, '张爪到位。启动第二步后先空载采集，再手动试夹')
+            self.measure()
+            self.begin_phase(4, '试夹结束，已张爪。标定不拧转，直接进入复位')
+        else:
+            self.gate('① 确认螺杆居中，夹爪对准试夹时的两个凸臂，台阶有下降净空')
+            self.begin_phase(2, '已确认对位。启动第二步，竖直下降并检测接触')
+            self.vertical('② 竖直下降', p.height)
+            self.grip()
+            self.begin_phase(3, '已确认夹牢。启动第三步，同步旋转上升')
+            # 人工确认后再用新回读核实夹持，避免在失夹消抖期间发出旋转目标。
+            for _ in range(CONTACT_SAMPLES):
+                self.cycle(moving=True, precise=True)
+                if self.loss:
+                    raise Halt('拧转前双侧保持电流不足，请检查台阶贴合及夹持状态')
+            self.turn_zero = self.actual[WRIST], self.height
+            self.vertical('③ 同步拧转上升', p.height+self.cfg.rise, True)
+            if abs(self.turn-abs(self.cfg.rotation)) > 17*TICK_DEG:
+                raise Halt('转角未到位')
+            self.gate('④ 已停止。确认螺母仍留在杆上并可自行保持', '确认松爪')
+            self.begin_phase(4, '已确认可松爪。启动第四步，松爪并撤回')
+            self.gripping = False
+            self.turn_zero = None
+            self.single('④ 松爪', self.jaws(p.open_ticks))
+        self.gate('④ 确认已松开且无挂卡，允许上提')
+        self.vertical('④ 竖直撤离', HIGH)
+        if self.height < self.cfg.top+self.cfg.clearance+p.radius:
+            raise Halt('撤离高度未满足杆顶净空')
+        self.gate('④ 确认整个爪已高于杆顶，可以闭爪并侧撤')
+        if np.any(self.shift):
+            self.shift_support(HIGH, np.zeros(2), p.nominal_track, restoring=True)
+        self.axial_active = False
+        self.single('④ 高位闭爪', self.jaws(0))
+        self.follow(p.swing, reverse=True, wrist=self.targets[WRIST])
+        self.single('④ 离开杆后按原始圈数回腕', {WRIST: self.initial[WRIST]})
+        self.follow(p.lift, reverse=True)
+        self.follow(p.trial, reverse=True)
+        self.gate('④ 确认 L2 已可靠着地，允许回中')
+        self.lifted = False
+        for path in reversed(p.prep):
+            self.follow(path, reverse=True)
+        self.state('动作结束，四足回中，保持 24 台力矩。支撑后卸力退出')
+        self.stopped = True
 
-    def turn(self, plan):
-        self.prepare_reference(plan)
-        ref=self.reference
-        endpoint=min(self.c.total_angle_deg,self.cumulative_target_deg+self.c.angle_deg)
-        self.phase=f'旋松累计{self.cumulative_target_deg:g}° → {endpoint:g}°'
-        self.safety.transition(SafetyState.MOVING,self.phase)
-        coordinator=SyncCoordinator(self.c,self.cumulative_target_deg,
-                                    thread_rise(self.cumulative_target_deg,self.c.lead_mm),
-                                    ref['quantization_peak_mm'])
-        deadline=self.active_time()+(endpoint-self.cumulative_target_deg)/self.c.speed_deg_s*4+30
-        stable=0
-        rejected_since=None
-        previous=self.active_time()
-        pauses=self.paused_seconds
+    def checked_compute(self, build, *, descending=False):
+        """后台求解时由串口线程保持监测，不占用通信看门狗的时限。"""
+        result = queue.Queue()
+
+        def compute():
+            try:
+                result.put(build())
+            except Exception as exc:
+                result.put(exc)
+
+        threading.Thread(target=compute, daemon=True).start()
         while True:
-            rows=self.tick()
-            now=self.active_time()
-            if now>deadline:
-                raise Fault('turn_timeout','分段旋转跟随超时')
-            if pauses!=self.paused_seconds:
-                coordinator.angular_speed=coordinator.axial_speed=0.
-                pauses=self.paused_seconds
-            dt=max(.001,min(PERIOD,now-previous))
-            previous=now
-            q=self.model.angles({i:r['position'] for i,r in rows.items()})
-            current_feet=np.array([self.model.fk(k,q[k]) for k in SUPPORT])
-            shifts=ref['feet']-current_feet
-            rotation,translation,residual=support_pose(ref['feet'],current_feet)
-            axis=rotation@self.model.fk_pose(1,q[1])[:3,1]
-            axis_error=math.degrees(math.acos(float(np.clip(-axis[2],-1,1))))
-            grip=rotation@(self.model.fk(1,q[1])+self.model.fk_pose(1,q[1])[:3,1]*self.c.grip_drop_mm)+translation
-            angle=wrist_angle(ref['zero'],rows[WRIST]['position'],self.c.rotation_sign)
-            theory=thread_rise(angle,self.c.lead_mm)
-            tcp_error=grip-ref['grip_origin']-[0,0,theory]
-            spread=float(np.ptp(shifts[:,2]))
-            if (axis_error>1. or spread>self.c.sync_tolerance_mm or
-                    max(residual)>self.c.sync_tolerance_mm or
-                    np.linalg.norm(translation[:2])>self.c.sync_tolerance_mm or
-                    np.max(abs(tcp_error))>2*self.c.sync_tolerance_mm):
-                raise Fault('tcp_sync','模型TCP三向/轴线/三支撑腿一致性检查失败')
-            wrist_error=abs(rows[WRIST]['position']-self.targets[WRIST])
-            support_error=max(abs(rows[i]['position']-self.targets[i])
-                              for k in SUPPORT for i in tuple(init.LEGS.values())[k][:3])
-            old_angle,old_rise=coordinator.angle,coordinator.rise
-            step=coordinator.update(angle,float(shifts[:,2].mean()),wrist_error,support_error,endpoint,dt)
-            self.sync=dict(wrist_target_angle_deg=wrist_angle(ref['zero'],self.targets[WRIST],self.c.rotation_sign),
-                wrist_actual_angle_deg=angle,theoretical_rise_mm=theory,
-                support_target_rise_mm=coordinator.rise,support_estimated_rise_mm=shifts[:,2].tolist(),
-                body_estimated_translation_mm=translation.tolist(),body_estimated_rotation=rotation.tolist(),
-                tcp_estimated_position_mm=grip.tolist(),tcp_error_mm=tcp_error.tolist(),
-                support_spread_mm=spread,axis_error_deg=axis_error,e_sync_mm=step['e_sync_mm'],
-                sync_state=step['state'],correction_mm=step['correction_mm'],
-                quantization_peak_mm=ref['quantization_peak_mm'])
-            external=self.external.read(time.monotonic())
-            self.emit('sync',**self.sync,external=external)
-            if (coordinator.angle>=endpoint-1e-9 and abs(angle-endpoint)<=8*TICK_DEG
-                    and abs(shifts[:,2].mean()-thread_rise(endpoint,self.c.lead_mm))<=self.c.sync_tolerance_mm
-                    and wrist_error<=8 and support_error<=8 and all(abs(rows[i]['velocity'])<=1 for i in init.IDS)):
-                stable+=1
-                if stable>=3:
-                    self.cumulative_target_deg=endpoint
-                    self.safety.transition(SafetyState.SEGMENT_DONE,'本段模型目标完成')
-                    self.emit('segment_complete',cumulative_target_deg=endpoint,**self.sync,
-                              text='本段腕角/模型目标完成；工件真实角度和升程需独立测量')
-                    return
-            else:
-                stable=0
-            coordinate=step['rise_mm']/ref['z'][-1]*(len(ref['rise'])-1)
-            index=min(int(coordinate),len(ref['rise'])-2)
-            desired=ref['rise'][index]+(ref['rise'][index+1]-ref['rise'][index])*(coordinate-index)
-            targets=encode(self.model,desired,ref['targets'])
-            for i in init.LEGS['L2'][:3]:
-                targets[i]=ref['targets'][i]
-            targets[WRIST]=ref['zero']+self.c.rotation_sign*round(step['angle_deg']/TICK_DEG)
-            # 多轴一次组写；单个候选不得远离本轮实际反馈。
-            if any(abs(targets[i]-rows[i]['position'])>12 for i in init.IDS):
-                coordinator.angle,coordinator.rise=old_angle,old_rise
-                coordinator.angular_speed=coordinator.axial_speed=0.
-                rejected_since=now if rejected_since is None else rejected_since
-                if now-rejected_since>self.c.correction_timeout_s:
-                    raise Fault('sync_stall','量化目标持续超过12 tick跟随预算，停止纠偏')
+            self.cycle(descending=descending)
+            try:
+                plan = result.get_nowait()
+            except queue.Empty:
                 continue
-            rejected_since=None
-            self.send(targets)
+            if isinstance(plan, Exception):
+                raise Halt(f'预检失败，{plan}')
+            return plan
+
+    def preflight(self):
+        self.state('正在预检全程，请等待')
+        self.plan = plan = self.checked_compute(lambda: Plan(
+            self.cfg, self.model, self.initial, self.io.initial_rows, self.io.current_profiles))
+        self.emit('plan', feet=plan.feet.tolist(), offset=plan.offset.tolist(),
+                  margin=plan.margin, height=plan.height, calibration=plan.cal,
+                  low=plan.low, low_mode=plan.low_mode,
+                  align=plan.align, end=plan.end, speed=plan.speed)
 
     def run(self):
+        failed = []
         try:
             OUTPUT.mkdir(parents=True, exist_ok=True)
-            source = getattr(self.io,'data_source','hardware')
-            self.experiment_dir = OUTPUT / f'{source}_{time.time_ns()}'
-            self.experiment_dir.mkdir()
-            path = self.experiment_dir/'raw_log.jsonl'
-            self.log = AsyncTextLog(path)
-            metadata=dict(data_source=source,software_sha256=software_hash(),
-                          initialization_modes=self.io.operating_modes,
-                          calibration_status='pending',hardware_models={},task_config=None)
-            config_file=self.experiment_dir/'experiment_config.json'
-            config_file.write_text(json.dumps(metadata,ensure_ascii=False,indent=2),encoding='utf-8')
-            self.emit('notice', text=f'日志：{path}')
+            stem = OUTPUT / f'hardware_{time.time_ns()}'
+            self.log = AsyncTextLog(stem.with_suffix('.events.log'))
+            self.joints = JointRecorder(stem.with_suffix('.joints.csv'))
+            self.emit('config', setup=None if self.home_only else asdict(self.cfg),
+                      home_only=self.home_only, port=self.io.port, modes=MODES)
             self.initial = self.io.initialize(self)
             self.targets = dict(self.initial)
-            self.monitor = WholeBodyMonitor(self.io.initial_rows,self.io.operating_modes,self.initial)
-            self.safety.transition(SafetyState.READY,'公共初始化完成')
-            metadata['hardware_models']={str(i):r['model'] for i,r in self.io.initial_rows.items()}
-            metadata['hardware_initial_rows']=self.io.initial_rows
-            config_file.write_text(json.dumps(metadata,ensure_ascii=False,indent=2),encoding='utf-8')
-            self.last_cycle = None
-            self.emit('initialized', text='公共初始化完成，24台保持力矩；核对实测尺寸及试夹电流后预检')
-            while True:
-                c = self.gate('等待实测几何与试夹设置，点击“预检并显示摆位”', 'plan')
+            self.read_started = self.last = time.monotonic()
+            if self.home_only:
+                self.cycle()
+                worst = max(abs(self.actual[i]-self.initial[i]) for i in IDS)
+                if worst > ARRIVAL_TICKS or any(abs(r['velocity']) > 1 for r in self.rows.values()):
+                    raise RuntimeError(f'零位复核未通过，最大位置误差 {worst} tick 或仍在运动')
+                self.stopped = True
+                self.stage = '零位保持'
+                self.emit('homed', worst=worst, initial=self.initial)
+            else:
+                self.emit('initialized', initial=self.initial, devices=self.io.initial_rows)
                 try:
-                    c.validate_execution()
-                    calibration = None
-                    if c.calibration_path:
-                        calibration=validate_profile(json.loads(Path(c.calibration_path).read_text(encoding='utf-8-sig')),
-                            require_validated=not c.trial_mode,actual_models={i:r['model'] for i,r in self.io.initial_rows.items()})
-                        if not c.trial_mode:
-                            validate_conditions(calibration,c,self.io.operating_modes)
-                        if calibration.get('source') == 'mock' and source != 'mock':
-                            raise ValueError('Mock标定不能用于真实硬件')
-                    for i, ceiling in zip((*PAIR, WRIST), (*c.ceilings, c.max_wrist_a)):
-                        if ceiling > self.rows[i]['current_limit']*CURRENT_UNIT:
-                            raise ValueError(f'ID{i}中止电流超过设备Current Limit')
-                    # 规划在纯计算线程执行，硬件线程持续组读，不让单次IK阻塞看门狗。
-                    results=queue.Queue()
-                    def planning():
-                        try:
-                            results.put(build_plan(c,self.initial,self.io.initial_rows,self.model))
-                        except Exception as exc:
-                            results.put(exc)
-                    threading.Thread(target=planning,name='nut-plan',daemon=True).start()
-                    while results.empty():
-                        self.tick()
-                    plan=results.get_nowait()
-                    if isinstance(plan,Exception):
-                        raise plan
-                    if abs(c.speed_deg_s-self.io.cfg.steer_speed) > 1e-9:
-                        raise ValueError('腕速必须与初始化前设置一致；改速度请结束并重新初始化')
-                    break
-                except ValueError as exc:
-                    self.emit('notice', text='预检未通过，保持初始化姿态：'+str(exc))
-            self.c = c
-            self.calibration=calibration
-            policies={str(i):dict(p) for i,p in (calibration or {}).get('motors',{}).items()
-                      if p.get('status')=='validated'}
-            for i,ceiling in zip((*PAIR,WRIST),(*c.ceilings,c.max_wrist_a)):
-                policies.setdefault(str(i),{})['peak_a']=min(ceiling,policies.get(str(i),{}).get('peak_a') or ceiling)
-            self.monitor.policies=policies
-            metadata.update(task_config=asdict(c),calibration_status=(calibration or {}).get('status','pending'),
-                            calibration_snapshot=calibration,load_policies=policies,
-                            quantization_peak_mm=plan.quantization_peak_mm,
-                            external_sensors='unavailable' if self.external.provider is None else 'provider_configured')
-            config_file.write_text(json.dumps(metadata,ensure_ascii=False,indent=2),encoding='utf-8')
-            self.tick()
-            self.emit('plan', config=asdict(c), xy=plan.axis_xy.tolist(),
-                      quantization_peak_mm=plan.quantization_peak_mm,
-                      micro_rise_below_model_error=thread_rise(c.angle_deg,c.lead_mm)<=plan.quantization_peak_mm,
-                      calibration_status=metadata['calibration_status'],
-                      body_height_mm=plan.body_before_mm, q=plan.target_q.tolist(),
-                      text=f'夹具轴线X={plan.axis_xy[0]:.2f}, Y={plan.axis_xy[1]:.2f} mm；'
-                           f'夹点Z={c.grip_height_mm:g} mm；准备后机身原点高{plan.body_before_mm:.2f} mm')
-            self.gate('先保持目标区域无工件，确认全路径、地面净空及可靠承托，再继续准备')
-            self.move('四腿固定名义轮心下蹲，预留升程', plan.squat)
-            self.move('L2空载移到竖直轴夹持姿态', plan.approach)
-            full_rise=thread_rise(c.total_angle_deg,c.lead_mm)
-            self.gate(f'确认L1/L3/L4支撑与防倾承托，继续做空载{full_rise:g} mm升程检查')
-            self.move(f'三支撑腿空载抬升{full_rise:g} mm', plan.rise, speed=3.)
-            self.gate('观察固定标记确认无横移、倾斜或支撑轮滚动；继续回到夹持起始高度')
-            self.move('空载回到起始高度', plan.rise[::-1], speed=3.)
-            rot = self.c.opening_rotation_deg/TICK_DEG
-            self.closed = {PAIR[0]: self.initial[PAIR[0]]+round(rot),
-                           PAIR[1]: self.initial[PAIR[1]]-round(rot)}
-            opened = {i: v+round(self.c.opening_deg/(2*TICK_DEG)) for i, v in self.closed.items()}
-            self.move_claws(opened)
-            self.gate('按显示的XY摆放并固定下件，两相对翼位于爪内；核对夹点高度、同轴、净空后继续低速合爪')
-            self.grip()
-            while self.cumulative_target_deg < c.total_angle_deg:
-                next_angle=min(c.total_angle_deg,self.cumulative_target_deg+c.angle_deg)
-                self.gate(f'确认工件跟转、夹持稳定及啮合余量；下一段到累计{next_angle:g}°，不重置螺纹参考')
-                self.turn(plan)
-            self.phase = '完成并保持'
-            self.emit('notice', text='保持24台力矩并继续监测；先承托再按结束卸力。不会自动松爪或反转复位。')
-            self.gate('任务指令完成，独立验收工件后先承托再结束卸力；保持超过设定时限会按保护流程退出','finish')
+                    self.preflight()
+                    self.execute()
+                except (Halt, ValueError) as exc:
+                    self.stopped = True
+                    self.state(f'已停止，保持最后目标，禁止续跑。{exc}。请承托后卸力')
+            while True:
+                self.cycle()
         except InterruptedError as exc:
             self.emit('notice', text=str(exc))
         except Exception as exc:
-            # 禁止发生异常后仍按累计腕角继续推进支撑目标。
-            code=getattr(exc,'code','unclassified')
-            self.safety.transition(SafetyState.LOCAL_FAULT if code in ('grip_loss','grip_unstable','sync_stall')
-                                   else SafetyState.EMERGENCY,str(exc))
-            try:
-                self.emit('error', text=str(exc), fault_code=code,safety_state=self.safety.state.value,
-                          feedback_valid=False,traceback=traceback.format_exc())
-            except Exception:
-                self.events.put(dict(kind='error', text=str(exc)))
+            self.events.put(dict(kind='error', text=str(exc)))
+            if self.log:
+                self.emit('error', text=str(exc), trace=traceback.format_exc(),
+                          communication=self.io.last_read_failure)
         finally:
-            self.stop.set()
-            self.safety.transition(SafetyState.RELEASING,'沿用原保护退出策略，需要机械承托')
             try:
                 failed = self.io.close()
             except Exception as exc:
                 failed = list(IDS)
-                self.events.put(dict(kind='error', text=f'卸力清理异常：{exc}'))
-            self.safety.transition(SafetyState.UNCONFIRMED if failed else SafetyState.RELEASED)
-            try:
-                self.emit('released',failed=failed,mutated=self.io.mutated,safety_state=self.safety.state.value)
-            except Exception as exc:
-                self.events.put(dict(kind='released',failed=failed,mutated=self.io.mutated,log_error=str(exc)))
-            if self.log:
-                try:
-                    self.log.close()
-                except Exception as exc:
-                    self.events.put(dict(kind='error', text=f'日志收尾失败：{exc}'))
-            if self.experiment_dir and (self.experiment_dir/'raw_log.jsonl').exists():
-                try:
-                    from nut_analysis import export_experiment
-                    export_experiment(self.experiment_dir)
-                except Exception as exc:
-                    self.events.put(dict(kind='error',text=f'卸力后的分析导出失败，保留原始JSONL：{exc}'))
-            self.events.put(dict(kind='finished'))
+                self.events.put(dict(kind='error', text=f'卸力清理异常，{exc}'))
+            for logger in (self.joints, self.log):
+                if logger:
+                    try:
+                        logger.close()
+                    except Exception as exc:
+                        self.events.put(dict(kind='error', text=f'日志关闭异常，{exc}'))
+            self.events.put(dict(kind='released', failed=failed, changed=self.io.mutated))
