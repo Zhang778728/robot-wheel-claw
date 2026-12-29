@@ -62,10 +62,24 @@
   "l1_body_left_mm": 20,
   "l1_body_forward_mm": 10,
   "l2_support_j4_deg": 5,
+  "l1_fold_j1_deg": -30,
   "l1_lift_retract_mm": 20,
   "l1_lift_inward_mm": 20,
   "l1_lift_gather_height_mm": 30,
   "l1_capture_j3_deg": 15,
   "l1_vertical_until_height_mm": 550,
-  "l1_lift_max_forward_mm": 120
+  "l1_lift_max_forward_mm": 120,
+  "obstacle_start": {
+    "source_plan": "hardware_1797579057774463700, stages 6/13 (open) and 17 (aligned, before rolling)",
+    "model_id": "four_leg_craig_mdh_measured_2026_11_20",
+    "joint_delta_ticks": {
+      "L1": [-536, 2048, 523, 0],
+      "L2": [536, 2048, 537, -57],
+      "L3": [-637, 0, 0, 1024],
+      "L4": [637, 0, 0, -1024]
+    },
+    "front_reference_closed_ticks": {"L1": [1509, 992], "L2": [1374, 3385]},
+    "front_open_delta_ticks": {"L1": [1219, -158], "L2": [1220, -159]},
+    "front_hold_delta_ticks": {"L1": [689, -688], "L2": [690, -689]}
+  }
 }

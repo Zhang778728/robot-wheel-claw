@@ -6,7 +6,8 @@ import time
 import tkinter as tk
 from tkinter import ttk, messagebox
 
-from cart_motion import (CartController, cart_defaults, validate_config, JOINT_NAMES,
+from cart_motion import (CartController, push_defaults, validate_config, JOINT_NAMES,
+                         PUSH_STEP_MM, PUSH_SPEED_SCALE,
                          CART_POSITION_TOLERANCE_DEG, CART_POSITION_TOLERANCE_TICKS,
                          CART_TCP_TOLERANCE_MM, ROD_OPEN_PHASE_TOLERANCE_DEG)
 
@@ -16,15 +17,17 @@ class CartApp:
     轨迹计算和执行在cart_motion.CartController中。调整参数时优先修改下方
     labels对应的配置键或cart_geometry.json默认值，不要改表格显示的实测值。
     """
-    def __init__(self, root, port, baud):
+    def __init__(self, root, port, baud, staged=False):
         self.root, self.port, self.baud = root, port, baud
         self.controller = None
         self.closing = False
         self.error = ''
         # 唯一配置对应当前L2顶部套杆。这里只打开窗口，点击初始化才连接设备。
-        self.config = cart_defaults()
-        root.title('轮爪机器人 · L2抓杆 → L1接杆 / 不推行【实机】')
+        self.config = push_defaults(staged)
+        root.title('轮爪机器人 · '+('分段承重' if staged else '双爪抓杆')+'与后轮推车【实机】')
         root.geometry('1160x960')
+        controls=ttk.Frame(root,padding=10)
+        controls.pack(side='top',fill='x')
         # 参数及交互面板较多，小屏幕使用滚动容器，避免控制按钮落在窗口外。
         canvas=tk.Canvas(root,highlightthickness=0)
         page_scroll=ttk.Scrollbar(root,orient='vertical',command=canvas.yview)
@@ -35,19 +38,26 @@ class CartApp:
         page=canvas.create_window((0,0),window=frame,anchor='nw')
         frame.bind('<Configure>',lambda _:canvas.configure(scrollregion=canvas.bbox('all')))
         canvas.bind('<Configure>',lambda e:canvas.itemconfigure(page,width=e.width))
-        ttk.Label(frame,text='一次开始 → 准备及L2自动抓杆 → 先左移/转腕 → L1抬臂/机身前移 → L1接杆 → 双爪保持',font=('',13)).pack(anchor='w',pady=(0,12))
+        heading=('分段承重 · L2抓杆 → 四腿协调 → L1两次试抬 → 内收接杆 → 调姿 → 后轮推车'
+                 if staged else 'L2抓杆 → 后腿准备 → L1内收接杆 → 双前腿直立承重 → 后轮推车')
+        ttk.Label(frame,text=heading,font=('',13)).pack(anchor='w',pady=(0,12))
+        ttk.Label(frame,text='L1、L2各自搭杆时J2从约−182°转至−180°，对应连杆2沿机身+Z。推行时两侧J2均保持−180°。').pack(anchor='w')
         ttk.Label(frame,text='初始化时可靠支撑；当前TCP为轮爪中心。机身+X前、+Y左、+Z上。').pack(anchor='w')
         ttk.Label(frame,text='运行模式：J1～J3为Position（3）；J4和轮爪为Extended Position（4），配置后回读确认。').pack(anchor='w')
         ttk.Label(frame,text=f'关节误差≤{CART_POSITION_TOLERANCE_DEG:g}°（{CART_POSITION_TOLERANCE_TICKS} tick）；模型TCP容差≤{CART_TCP_TOLERANCE_MM:g} mm；仍检查接入几何。').pack(anchor='w')
         ttk.Label(frame,text=f'两半爪合计相位误差≤{ROD_OPEN_PHASE_TOLERANCE_DEG:g}°；开口相对设定方向偏差≤{self.config["rod_top_direction_tolerance_deg"]:g}°。').pack(anchor='w')
-        ttk.Label(frame,text='L2合爪后先左移20 mm，再将J4反转5°，L1抬起时累计前移10 mm。').pack(anchor='w')
-        ttk.Label(frame,text='L1先内收上抬，允许提前外绕；低位限制前伸。到高点直接张爪、J3搭杆，不另走两段平移。').pack(anchor='w')
-        ttk.Label(frame,text='55 cm为模型估算高度，非实时测高；缩短水平伸出不等于侧移很小，请核对外侧运动空间。').pack(anchor='w')
-        ttk.Label(frame,text='L1收臂抬高时，后腿先朝机身±Y岔开，再将J3伸至0°；J2配合接地、L2配合机身升高。').pack(anchor='w')
+        if staged:
+            ttk.Label(frame,text='全程外部防倾支撑。L2合爪后暂停。L1先接地，后轮名义落点固定，试抬后停两次，前倾勿继续。').pack(anchor='w')
+            ttk.Label(frame,text='分段模式跳过旧电机读数复现。').pack(anchor='w')
+        else:
+            ttk.Label(frame,text='L2合爪后先左移20 mm、J4反转5°；后腿准备时，L2保持抓点、L1同步内收。').pack(anchor='w')
+        ttk.Label(frame,text='L1优先内收。默认−30°方案不可行时可能向右大幅外摆至J1 +25°，须有外部防倾支撑并留足右侧净空。').pack(anchor='w')
+        ttk.Label(frame,text='靠杆后J1保持镜像角，J2和J3配合搭杆。前伸限幅使用模型估算高度。').pack(anchor='w')
+        if not staged:
+            ttk.Label(frame,text='L3 J1朝−Y、L4 J1朝+Y，J2/J3/J4回初始化；L1抬起后后腿保持该目标。').pack(anchor='w')
         ttk.Label(frame,text=f'杆沿机身Y、中心Y={self.config["center_y_mm"]:g}、长{self.config["width_mm"]:g}、直径{self.config["handle_diameter_mm"]:g} mm；杆X及高度以下方输入为准。').pack(anchor='w')
         ttk.Label(frame,text='Z补偿是实验假设；新受力方向尚未标定。机身前倾时，机身−Z不等于世界竖直向下。').pack(anchor='w')
-        ttk.Label(frame,text=f'接入模式：{self.config.get("rod_capture_mode","linear")}；J3主导时自动计算预抓点，J1保持，J2限幅配合；杆X必须按实物填写。').pack(anchor='w')
-        ttk.Label(frame,text=f'L2追加J3补偿{self.config.get("rod_capture_j3_extra_deg",0):g}°；L1张开后仅转J3共{self.config["l1_capture_j3_deg"]:g}°，其余关节保持，再确认入杆并合爪。').pack(anchor='w')
+        ttk.Label(frame,text='两侧张爪后和合爪前分别暂停。核对杆已入爪、无干涉后再继续。J2目标与两端限位均须留出48 tick。').pack(anchor='w')
         if self.config.get('rod_opening_mode') == 'measured_ticks':
             ticks = self.config['rod_opening_measured_ticks']
             ttk.Label(frame,text=f'实测张开姿态：ID10={ticks["10"]}、ID11={ticks["11"]} tick（按初始化圈数匹配等效目标）；下摆时保持，45°及各开60°设置不生效。').pack(anchor='w')
@@ -59,11 +69,7 @@ class CartApp:
         labels=[('near_handle_x_mm','初始杆X（实物须一致）/ mm'),
                 ('handle_axis_height_mm','实测杆轴离地 / mm'),
                 ('rod_body_origin_height_after_prepare_mm','准备后原点离地 / mm'),
-                ('rod_top_clearance_mm','旧直线模式顶部高度 / mm'),
-                ('rod_top_retreat_mm','高位靠机身退距 / mm'),
-                ('rod_top_side_offset_mm','L2侧向绕行偏移 / mm'),
-                ('rod_top_capture_offset_mm','套杆后轮心高于杆 / mm'),
-                ('rod_top_grip_y_offset_mm','抓点相对杆中心Y / mm'),
+                ('rod_top_grip_y_offset_mm','L2抓点相对杆中心Y / mm'),
                 ('l1_inward_during_l2_lift_deg','L2抬起时L1朝+X收拢 / °'),
                 ('body_lower_mm','先下蹲 / mm'),('body_back_mm','机身后移 / mm'),
                 ('body_right_mm','机身右移 / mm'),('body_speed_mm_s','机身移动速度 / mm/s'),
@@ -71,21 +77,23 @@ class CartApp:
                 ('motion_speed_scale','运动倍率 / 0.1～4'),('rod_z_compensation_mm','L2实验Z补偿 / mm（0～70）'),
                 ('rod_balance_extra_back_mm','额外后移 / mm'),('rod_balance_extra_right_mm','额外右移 / mm'),
                 ('rod_capture_speed_scale','下降倍率 / 0.1～2'),
-                ('rod_capture_j2_max_deg','J3接入时J2最大配合角 / °'),
-                ('rod_capture_j3_extra_deg','L2 J3下摆追加补偿 / °'),
                 ('rod_opening_forward_tilt_deg','开口朝下向+X偏角 / °')]
         if self.config.get('rod_opening_mode') == 'measured_ticks':
             labels = [(key,label) for key,label in labels if key != 'rod_opening_forward_tilt_deg']
-        labels.extend([('l1_grip_y_offset_mm','L1抓点相对杆中心Y / mm'),
-                       ('l1_extra_z_mm','L1额外高度补偿 / mm'),
-                       ('l1_lift_retract_mm','L1起步后收 / mm'),
+        labels.extend([('l1_lift_retract_mm','L1起步后收 / mm'),
                        ('l1_lift_inward_mm','L1起步向左靠近 / mm'),
                        ('l1_lift_gather_height_mm','L1收臂时离地抬高 / mm'),
-                       ('l1_vertical_until_height_mm','L1前伸限幅至估算离地 / mm'),
+                       ('l1_vertical_until_height_mm','L1高位靠杆参考离地 / mm'),
                        ('l1_lift_max_forward_mm','L1低位前伸上限 / mm'),
-                       ('l1_capture_j3_deg','L1张开后J3搭杆总角度 / °'),
+                       ('l1_fold_j1_deg','L1抬高首选J1角 / °'),
                        ('l1_body_left_mm','L1抬臂前机身左移 / mm'),
-                       ('l1_body_forward_mm','L1抬臂时机身前移 / mm'),('l2_support_j4_deg','L2 J4反转幅度 / °')])
+                       ('l2_support_j4_deg','L2 J4反转幅度 / °')])
+        if staged:
+            labels=[('support_back_mm','承重时机身后移 / mm'),
+                    ('support_rise_mm','承重时机身抬高 / mm'),
+                    ('trial_lift_mm','L1首次试抬 / mm（再到10）'),
+                    ('support_pitch_deg','合爪后机头上调 / °（0关闭）')]+[
+                        pair for pair in labels if pair[0]!='pre_l1_speed_scale']
         for n,(key,label) in enumerate(labels):
             row,col=divmod(n,3)
             ttk.Label(fields,text=label).grid(row=row,column=col*2,sticky='w',padx=6,pady=5)
@@ -94,18 +102,37 @@ class CartApp:
             entry=ttk.Entry(fields,textvariable=var,width=13)
             entry.grid(row=row,column=col*2+1,padx=6)
             self.entries.append(entry)
-        ttk.Label(frame,text='L2准备、绕行、转爪、下降及合爪自动衔接。原前段倍率3改为9；实际速度仍受设备能力及跟随误差约束。',wraplength=1000).pack(anchor='w')
-        ttk.Label(frame,text='先左移、转腕，再随L1抬起前移，L2和后腿协调；额外Z只用于抬腿绕行。程序不测接触力、质心或滑动。参数初始化前修改。结束/Esc会卸力，先承托机身。',wraplength=1000).pack(anchor='w',pady=(2,10))
-        buttons = ttk.Frame(frame)
+        drive=ttk.Frame(controls)
+        drive.pack(fill='x')
+        ttk.Label(drive,text='每次推车距离 / mm').pack(side='left')
+        self.values['push_distance_mm']=tk.StringVar(value=str(self.config['push_distance_mm']))
+        entry=ttk.Entry(drive,textvariable=self.values['push_distance_mm'],width=7)
+        entry.pack(side='left',padx=6)
+        self.entries.append(entry)
+        ttk.Label(drive,text=f'初始化前填写 1～{PUSH_STEP_MM}，填 0 仅抓杆。推行速度 {PUSH_SPEED_SCALE:g} 倍，每点一次推一段。').pack(side='left')
+        ttk.Label(controls,text='无接触力、倾角和打滑反馈。暂停仅保持当前目标。结束、Esc、关窗或故障会尝试卸力，须提前承托机身。',wraplength=1000).pack(anchor='w',pady=(2,10))
+        buttons = ttk.Frame(controls)
         buttons.pack(fill='x')
         self.init_button = ttk.Button(buttons, text='1 初始化并预检', command=self.initialize)
         self.init_button.pack(side='left', padx=3)
         self.continue_button = ttk.Button(buttons, text='2 确认稳定 / 继续下一阶段', command=self.advance, state='disabled')
         self.continue_button.pack(side='left', padx=3)
+        self.align_button=ttk.Button(buttons,text='3 后轮对正',state='disabled',
+                                     command=lambda:self.drive_command('align'))
+        self.push_button=ttk.Button(buttons,text='4 推车前进',state='disabled',
+                                    command=lambda:self.drive_command('push'))
+        self.pause_button=ttk.Button(buttons,text='暂停并保持',state='disabled',
+                                     command=lambda:self.drive_command('pause'))
+        for button in (self.align_button,self.push_button,self.pause_button):
+            button.pack(side='left',padx=3)
         self.end_button = ttk.Button(buttons, text='结束并卸力', command=self.end, state='disabled')
         self.end_button.pack(side='left', padx=3)
+        self.build_monitor(frame, controls, 'cart_push')
+
+    def build_monitor(self, frame, controls, log_folder):
+        """共用实机回读、界面心跳和结束卸力，任务按钮由各入口创建。"""
         self.status = tk.StringVar(value='尚未连接。使用已保存的小车配置。')
-        ttk.Label(frame, textvariable=self.status, wraplength=850, font=('', 11)).pack(anchor='w', pady=12)
+        ttk.Label(controls, textvariable=self.status, wraplength=850, font=('', 11)).pack(anchor='w', pady=12)
         self.torque = tk.StringVar(value='实测力矩：尚未读取')
         ttk.Label(frame, textvariable=self.torque).pack(anchor='w')
         self.progress = ttk.Progressbar(frame, maximum=100)
@@ -129,10 +156,10 @@ class CartApp:
             self.joints.insert('', 'end', iid=str(i), values=(f'{side}{leg}/{joint}', i, *(['—']*9)))
         self.detail = tk.Text(frame, height=6, state='disabled', wrap='word')
         self.detail.pack(fill='both', expand=True)
-        ttk.Label(frame, text='日志：matlab_sim/output/cart_push/；结束后先确认卸力结果，再关闭。').pack(anchor='w', pady=(8, 0))
-        root.protocol('WM_DELETE_WINDOW', self.close)
-        root.bind('<Escape>', lambda _: self.end())
-        root.after(50, self.poll)
+        ttk.Label(frame, text=f'日志保存在 matlab_sim/output/{log_folder}/，结束后先确认卸力结果，再关闭。').pack(anchor='w', pady=(8, 0))
+        self.root.protocol('WM_DELETE_WINDOW', self.close)
+        self.root.bind('<Escape>', lambda _: self.end())
+        self.root.after(50, self.poll)
 
     def append(self, text):
         self.detail.configure(state='normal')
@@ -169,6 +196,8 @@ class CartApp:
             messagebox.showerror('参数错误', str(exc))
             return
         self.error = ''
+        distance=c['push_distance_mm']
+        self.push_button.configure(text=f'4 推车前进 {distance:g} mm' if distance else '推车已关闭')
         self.joint_status.set('新会话初始化中：表内已有数值是上一会话记录，尚未获得新回读')
         for entry in self.entries:
             entry.configure(state='disabled')
@@ -176,13 +205,29 @@ class CartApp:
         self.end_button.configure(state='normal')
         self.controller.start()
 
+    def drive_command(self, command):
+        self.drive_controls('pending')
+        self.controller.commands.put(command)
+
+    def drive_controls(self, state):
+        for button,enabled in ((self.align_button,'align_ready'),(self.push_button,'push_ready'),
+                               (self.pause_button,'moving')):
+            button.configure(state='normal' if state==enabled else 'disabled')
+
+    def state_controls(self, event):
+        self.paused=event['state']=='paused'
+        self.continue_button.configure(text='确认稳定 / 恢复本段' if self.paused else '2 确认稳定 / 继续下一阶段',
+                                       state='normal' if event['state'] in ('waiting','paused') else 'disabled')
+        self.drive_controls(event['state'])
+
     def advance(self):
         self.continue_button.configure(state='disabled')
-        self.controller.commands.put('continue')
+        self.controller.commands.put('resume' if getattr(self,'paused',False) else 'continue')
 
     def end(self):
         if self.controller:
             self.controller.stop.set()
+            self.drive_controls('stopping')
             self.continue_button.configure(state='disabled')
             self.status.set('正在结束并确认卸力……')
 
@@ -205,8 +250,7 @@ class CartApp:
                 if kind == 'state':
                     self.status.set(e['text'])
                     self.append(e['text'])
-                    self.continue_button.configure(text='2 确认稳定 / 继续下一阶段',
-                                                   state='normal' if e['state'] == 'waiting' else 'disabled')
+                    self.state_controls(e)
                 elif kind == 'notice':
                     self.status.set(e['text'])
                     self.append(e['text'])
@@ -242,6 +286,7 @@ class CartApp:
                     self.append(text)
                     self.continue_button.configure(state='disabled')
                     self.end_button.configure(state='disabled')
+                    self.drive_controls('released')
                     self.init_button.configure(state='normal')
                     for entry in self.entries:
                         entry.configure(state='normal')
@@ -255,10 +300,11 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--port',default=DEFAULT_PORT)
     parser.add_argument('--baud',type=int,default=1000000)
+    parser.add_argument('--staged',action='store_true',help='分段承重，L1分步试抬，双爪抓稳后可手动推车')
     parser.add_argument('--initialize',action='store_true',help='打开后初始化；点击开始后L2自动接杆，随后进入L1')
     args=parser.parse_args()
     root=tk.Tk()
-    app=CartApp(root,args.port,args.baud)
+    app=CartApp(root,args.port,args.baud,staged=args.staged)
     if args.initialize:
         root.after(300,app.initialize)
     root.mainloop()

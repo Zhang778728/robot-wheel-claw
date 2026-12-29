@@ -160,12 +160,13 @@ def paired_j4(q, base):
     return base+float(np.interp(bend, _BENDS, _TRIM_DEG))
 
 
-def opened_targets(aligned, rows):
+def opened_targets(aligned, rows, *, legs=None):
     """保留初始化实际圈数。L3分别采用实测目标，其他腿仍为对称开爪。"""
     if init.WHEEL_PAIRS['L3'] != tuple(L3_OPEN):
         raise ValueError('L3左右舵机映射与实测记录不符')
     targets = dict(aligned)
-    for i in init.WHEEL_IDS:
+    legs = tuple(init.WHEEL_PAIRS) if legs is None else legs
+    for i in (i for leg in legs for i in init.WHEEL_PAIRS[leg]):
         if i in L3_OPEN:
             closed, opened, offset = L3_OPEN[i]
             shift = aligned[i]-closed
@@ -177,8 +178,8 @@ def opened_targets(aligned, rows):
         lo, hi = init.initialization_bounds(i, rows[i])
         if not lo <= targets[i] <= hi:
             raise ValueError(f'ID{i}正位开爪目标超出本次设备坐标限位')
-    for leg, pair in init.WHEEL_PAIRS.items():
-        opening = sum(targets[i]-aligned[i] for i in pair)*TICK_DEG
+    for leg in legs:
+        opening = sum(targets[i]-aligned[i] for i in init.WHEEL_PAIRS[leg])*TICK_DEG
         if not 0 < opening <= 110:
             raise ValueError(f'{leg}目标开度{opening:.2f}°不在步态范围内')
     return targets
@@ -227,27 +228,39 @@ def _timed_path(samples, nominal_s, overlap):
     return curves, u, duration*1.05
 
 
-def build_gait_plan(config, initial, rows, model):
-    """0预弯时从0..20 mm按1 mm递增找整条路径可行值；不更改实机限位。"""
+def build_gait_plan(config, initial, rows, model, *, rear_only=False):
+    """四腿入口自动搜索预弯。推车从两后爪各自的落脚姿态直接起步。"""
     validate_config(config)
+    if rear_only:
+        return _build_gait_plan(dict(config, crouch_mm=0.), initial, rows, model, rear_only=True)
     candidates = range(AUTO_CROUCH_MAX_MM+1) if config['crouch_mm'] == 0 else (config['crouch_mm'],)
     last_error = None
     for crouch in candidates:
         try:
-            return _build_gait_plan(dict(config, crouch_mm=float(crouch)), initial, rows, model)
+            return _build_gait_plan(dict(config, crouch_mm=float(crouch)), initial, rows, model,
+                                    rear_only=rear_only)
         except ValueError as exc:
             last_error = exc
     raise ValueError(f'步态全路径预检失败（预弯请求{config["crouch_mm"]:g} mm，'
                      f'0表示自动搜索0～{AUTO_CROUCH_MAX_MM} mm）：{last_error}') from last_error
 
 
-def _build_gait_plan(config, initial, rows, model):
+def joint_limits(model, k, bounds):
+    """本次设备坐标范围换算为各腿的机械角范围，保留J4圈数。"""
+    ids = tuple(init.LEGS.values())[k]
+    ticks = np.array([bounds[i] for i in ids]) - model.zero[k, :, None]
+    return np.sort(ticks * model.encoder_sign[k, :, None], axis=1).T * TICK_DEG
+
+
+def _build_gait_plan(config, initial, rows, model, *, rear_only=False):
     """纯数学预检；调用方提供本次实机限位，不读取仿真限位。"""
     validate_config(config)
     if not np.allclose(model.tool_rotation, [[-1, 0, 0], [0, 0, 1], [0, 1, 0]]):
         raise ValueError('TCP工具系与J4-A爪底几何约定不一致，请先核对标定')
     q0 = model.angles(initial)
-    if np.max(abs(q0[:, :3])) > 1e-8:
+    moving = (2, 3) if rear_only else (0, 1, 2, 3)
+    legs = tuple(f'L{k+1}' for k in moving)
+    if not rear_only and np.max(abs(q0[:, :3])) > 1e-8:
         raise ValueError('步态必须先完成公共初始化，J1～J3处于机械零位')
     if any(rows[i]['mode'] != GAIT_OPERATING_MODES[i] for i in IDS):
         raise ValueError('步态设备模式与任务模式表不一致')
@@ -258,22 +271,32 @@ def _build_gait_plan(config, initial, rows, model):
     closed_initial = dict(initial)
     nominal = np.array([model.fk(k, q) for k, q in enumerate(q0)])
     joint_bounds = []
-    bases = []
+    bases = [None] * 4
     aligned = dict(initial)
     for k, ids in enumerate(init.LEGS.values()):
-        lower, upper = np.sort((np.array([bounds[i] for i in ids])-model.zero[k, :, None])*model.encoder_sign[k, :, None], axis=1).T*TICK_DEG
+        lower, upper = joint_limits(model, k, bounds)
         joint_bounds.append((lower, upper))
+        if k not in moving:
+            continue
         base = paired_base(k, q0[k, 3], lower[3], upper[3])
-        bases.append(base)
+        bases[k] = base
         q4 = paired_j4(q0[k], base)
+        if rear_only:
+            if abs(q4 - q0[k, 3]) > 1.:
+                raise ValueError(f'L{k+1}落脚姿态未对正步态J4，不能起步')
+            continue
         aligned[ids[3]] = round(model.zero[k, 3]+model.encoder_sign[k, 3]*q4/TICK_DEG)
         if not bounds[ids[3]][0] <= aligned[ids[3]] <= bounds[ids[3]][1]:
             raise ValueError(f'L{k+1}朝向量化目标超限')
     q0 = model.angles(aligned)
-    initial = opened_targets(aligned, rows)
+    if not rear_only:
+        initial = opened_targets(aligned, rows, legs=legs)
     points, cuts = foot_path(config, nominal)
+    if rear_only:
+        # 保留两侧独立落脚高度，双臂不参加对角摆动及J4补偿。
+        points[:, :2] = nominal[:2]
     joints = np.zeros((len(points), 4, 4))
-    for k, ids in enumerate(init.LEGS.values()):
+    for k in moving:
         lower, upper = joint_bounds[k]
         joints[:, k, :] = model.ik_path(k, points[:, k, :], q0[k], lower, upper)
         previous = q0[k, 3]
@@ -287,43 +310,53 @@ def _build_gait_plan(config, initial, rows, model):
 
     values = np.tile([initial[i] for i in IDS], (len(points), 1)).astype(float)
     for k, ids in enumerate(init.LEGS.values()):
+        if k not in moving:
+            continue
         for j, i in enumerate(ids):
             values[:, IDS.index(i)] = model.zero[k, j]+model.encoder_sign[k, j]*joints[:, k, j]/TICK_DEG
     # 八个半爪保持开度不滚动；J4随俯仰微调。终点保持步态站姿。
     values[0] = [initial[i] for i in IDS]
+    if rear_only:
+        values[cuts[0]] = values[0]
     stages = []
     metadata = dict(crouch_mm=config['crouch_mm'], ground_step_mm=config['stride_mm'],
                     wheel_center_lift_mm=config['lift_mm'], j4_policy='A_paired_pads',
                     j4_base_deg=bases, leg_order=list(init.LEGS),
                     nominal_duty=config['duty'], l3_open_ticks={i:initial[i] for i in L3_OPEN},
                     open_speed_deg_s=HALF_SPEED*OPEN_SPEED_SCALE, ground_contact_measured=False)
-    curves, duration = [], config['prep_s']
-    for i in IDS:
-        curve = CubicHermiteSpline([0., 1.], [closed_initial[i], aligned[i]], [0., 0.])
-        duration = max(duration, derivative_max(curve, 1)*TICK_DEG/(JOINT_SPEED*GAIT_SPEED_SCALE),
-                       math.sqrt(derivative_max(curve, 2)*TICK_DEG/(JOINT_ACCEL*GAIT_SPEED_SCALE**2*.5)))
-        curves.append(curve)
-    stages.append(Stage('J4-A 闭爪转向，按各腿俯仰轴对齐', 'align', -1,
-                        curves, duration*1.05, aligned, tuple(init.J4_IDS),
-                        gate='转向到位。保持外部支撑，确认四爪开合空间和线束余量，再继续张开。异常时结束卸力。',
-                        tcp_goal=nominal.copy(), geometry_config=metadata))
-    # 八个半爪共享时间参数；任意一腿跟随等待会冻结整个阶段。
-    goal = dict(initial)
-    curves, duration = [], 1.
-    for i in IDS:
-        curve = CubicHermiteSpline([0., 1.], [aligned[i], goal[i]], [0., 0.])
-        duration = max(duration, derivative_max(curve, 1)*TICK_DEG/HALF_SPEED,
-                       math.sqrt(derivative_max(curve, 2)*TICK_DEG/(JOINT_ACCEL*.5)))
-        curves.append(curve)
-    stages.append(Stage('四腿同步开爪，L3 按实测位置张开', 'open', -1, curves,
-                        duration*1.05/OPEN_SPEED_SCALE, goal, tuple(init.WHEEL_IDS), tcp_goal=nominal.copy(),
-                        gate='开爪到位。确认各腿双爪朝下、方向正确、无干涉，再继续预弯。单侧翘起或开口异常请停止。',
-                        geometry_config=metadata))
+    if not rear_only:
+        curves, duration = [], config['prep_s']
+        for i in IDS:
+            curve = CubicHermiteSpline([0., 1.], [closed_initial[i], aligned[i]], [0., 0.])
+            duration = max(duration, derivative_max(curve, 1)*TICK_DEG/(JOINT_SPEED*GAIT_SPEED_SCALE),
+                           math.sqrt(derivative_max(curve, 2)*TICK_DEG/(JOINT_ACCEL*GAIT_SPEED_SCALE**2*.5)))
+            curves.append(curve)
+        stages.append(Stage('J4-A 闭爪转向，按各腿俯仰轴对齐', 'align', -1,
+                            curves, duration*1.05, aligned, tuple(init.LEGS[leg][3] for leg in legs),
+                            gate='转向到位。保持外部支撑，确认四爪开合空间和线束余量，再继续张开。异常时结束卸力。',
+                            tcp_goal=nominal.copy(), geometry_config=metadata))
+        # 参与开爪的半爪共享时间参数，任意一腿跟随等待会冻结整个阶段。
+        goal = dict(initial)
+        curves, duration = [], 1.
+        for i in IDS:
+            curve = CubicHermiteSpline([0., 1.], [aligned[i], goal[i]], [0., 0.])
+            duration = max(duration, derivative_max(curve, 1)*TICK_DEG/HALF_SPEED,
+                           math.sqrt(derivative_max(curve, 2)*TICK_DEG/(JOINT_ACCEL*.5)))
+            curves.append(curve)
+        stages.append(Stage('四腿同步开爪，L3 按实测位置张开', 'open', -1, curves,
+                            duration*1.05/OPEN_SPEED_SCALE, goal, tuple(i for leg in legs for i in init.WHEEL_PAIRS[leg]), tcp_goal=nominal.copy(),
+                            gate='开爪到位。确认各腿双爪朝下、方向正确、无干涉，再继续预弯。单侧翘起或开口异常请停止。',
+                            geometry_config=metadata))
     names = [f'起步预弯{config["crouch_mm"]:g} mm（保留落脚间距）']
     for phase in range(2*int(config['cycles'])):
         pair, support = ('L1/L4', 'L2/L3') if phase % 2 == 0 else ('L2/L3', 'L1/L4')
-        names.append(f'第{phase//2+1}周期：{pair}摆动，{support}支撑')
+        if rear_only:
+            names.append('L4抬腿前摆，L3蹬地' if phase % 2 == 0 else 'L3抬腿前摆，L4蹬地')
+        else:
+            names.append(f'第{phase//2+1}周期：{pair}摆动，{support}支撑')
     for name, start, end in zip(names, (0, *cuts[:-1]), cuts):
+        if rear_only and start == 0:
+            continue
         samples = values[start:end+1]
         overlap = transition_samples(config) if start else 0
         curves, u, duration = _timed_path(samples, (end-start)*config['dt_s'], overlap)
@@ -350,13 +383,42 @@ def _build_gait_plan(config, initial, rows, model):
             left = min(int(location), len(samples)-2)
             desired = ((1-(location-left))*points[start+left]
                        +(location-left)*points[start+left+1])
-            for k in range(4):
+            for k in moving:
                 if np.linalg.norm(model.fk(k, q[k])-desired[k]) > 1.:
                     raise ValueError(f'{name} L{k+1}插值/量化偏离轮心路径超过1 mm')
                 if abs(q[k, 3]-paired_j4(q[k], bases[k])) > 1.:
                     raise ValueError(f'{name} L{k+1}插值/量化偏离J4-A目标超过1°')
         stages.append(stage)
     return stages
+
+
+def opening_thresholds(stage, rows, targets, wheel_ids):
+    """只处理参与步态的轮爪开合的静止末段残差，不修改硬容差或直接跳到最终目标。
+
+    内部轨迹和实测速度均已停稳、全部最终单关节误差仍≤3°时，
+    剩余每侧≤4 tick且最终相位误差≤原41 tick下发门槛，才允许
+    沿原曲线收尾。全部目标发完后采用原45 tick终点相位容差。
+    仍由公共循环连续三轮确认、从零倍率恢复，并逐次检查新目标超前量。
+    """
+    normal = OPEN_PHASE_TOLERANCE_TICKS-8, OPEN_PHASE_TOLERANCE_TICKS-12
+    if stage is None or stage.kind != 'open' or set(stage.active) != set(wheel_ids):
+        return normal
+    selected = init.WHEEL_IDS if stage.leg == -1 else tuple(init.WHEEL_PAIRS.values())[stage.leg]
+    if set(wheel_ids) != set(selected):
+        return normal
+    if any(not 0 <= stage.goal[i]-targets[i] <= OPEN_TAIL_TICKS for i in wheel_ids):
+        return normal
+    if any(rows[i]['velocity'] != 0 or rows[i].get('velocity_trajectory') != 0
+           or rows[i].get('position_trajectory') != targets[i]
+           or rows[i].get('device_goal') != targets[i]
+           or abs(stage.goal[i]-rows[i]['position']) > CART_POSITION_TOLERANCE_TICKS
+           for i in wheel_ids):
+        return normal
+    sent_final = all(targets[i] == stage.goal[i] for i in wheel_ids)
+    limit = OPEN_PHASE_TOLERANCE_TICKS if sent_final else OPEN_PHASE_LEAD_TICKS
+    if opening_phase_error(stage, rows, stage.goal) > limit:
+        return normal
+    return limit+1, limit
 
 
 class GaitController(CartController):
@@ -398,30 +460,7 @@ class GaitController(CartController):
         super().emit(kind, **values)
 
     def opening_follow_thresholds(self, stage, rows, targets):
-        """只处理四爪开合的静止末段残差，不修改硬容差或直接跳到最终目标。
-
-        内部轨迹和实测速度均已停稳、全部最终单关节误差仍≤3°时，
-        剩余每侧≤4 tick且最终相位误差≤原41 tick下发门槛，才允许
-        沿原曲线收尾。全部目标发完后采用原45 tick终点相位容差。
-        仍由公共循环连续三轮确认、从零倍率恢复，并逐次检查新目标超前量。
-        """
-        normal = super().opening_follow_thresholds(stage, rows, targets)
-        if (stage is None or stage.kind != 'open' or stage.leg != -1
-                or set(stage.active) != set(init.WHEEL_IDS)):
-            return normal
-        if any(not 0 <= stage.goal[i]-targets[i] <= OPEN_TAIL_TICKS for i in init.WHEEL_IDS):
-            return normal
-        if any(rows[i]['velocity'] != 0 or rows[i].get('velocity_trajectory') != 0
-               or rows[i].get('position_trajectory') != targets[i]
-               or rows[i].get('device_goal') != targets[i]
-               or abs(stage.goal[i]-rows[i]['position']) > CART_POSITION_TOLERANCE_TICKS
-               for i in init.WHEEL_IDS):
-            return normal
-        sent_final = all(targets[i] == stage.goal[i] for i in init.WHEEL_IDS)
-        limit = OPEN_PHASE_TOLERANCE_TICKS if sent_final else OPEN_PHASE_LEAD_TICKS
-        if opening_phase_error(stage, rows, stage.goal) > limit:
-            return normal
-        return limit+1, limit
+        return opening_thresholds(stage, rows, targets, init.WHEEL_IDS)
 
     def endpoint_status(self, stage, rows):
         q = self.model.angles({i: rows[i]['position'] for i in IDS})
