@@ -13,6 +13,7 @@ numpy三角函数内部使用弧度。机身+X向前、+Y向左、+Z向上。
 """
 from dataclasses import dataclass, replace
 import csv
+from itertools import count
 import json
 import math
 from pathlib import Path
@@ -26,6 +27,7 @@ from scipy.interpolate import PchipInterpolator, CubicHermiteSpline
 
 import initialize_robot as init
 from path_motion import (Hardware, settings, TICK_DEG, VELOCITY_UNIT,
+                         StatusPacketLoss, SYNC_READ_TIMEOUT_MS,
                          derivative_max, TRACE_FIELDS, DIAGNOSTIC_FIELDS)
 
 ROOT = Path(__file__).resolve().parent
@@ -1891,6 +1893,85 @@ def build_plan(c, initial, rows, model, *, speed_scale=None):
 
 
 
+class PacketHold:
+    """一次丢包只重读一次。确认只解除通信暂停，不代表操作员已通过原动作的确认点。"""
+    _tokens = count(1)  # 不依赖系统时钟精度，每次重新开放确认都使用新编号。
+
+    def __init__(self, previous):
+        self.previous = previous
+        self.stable = 0
+        self.token = None
+        self.waiting_for_stability = False
+
+    def retry(self, controller, targets, last):
+        io = controller.io
+        failure = io.last_read_failure
+        controller.emit('state', state='link_retry', communication=failure,
+                        communication_timing=io.last_read_timing, targets=targets,
+                        previous_state=self.previous['state'],
+                        text=f"读取 ID{failure['expected_id']} 丢包，已冻结目标。正在重新读取全部24台，"
+                             "请保持支撑，勿接触机构。")
+        # 不重发目标，不拼接失败批次。给迟到包留出接收窗口，再清除所有端口的输入。
+        controller.stop.wait(SYNC_READ_TIMEOUT_MS / 1000)
+        init.check_cancel(controller)
+        io.bus.port.ser.reset_input_buffer()
+        io.config_read_at = None  # 强制重读偏移、设备上限和所有动态段。
+        if time.monotonic() - last >= CYCLE_ABORT_SECONDS:
+            raise RuntimeError('丢包后已超过控制周期上限，停止恢复')
+        rows = io.read()  # 再次失败直接交给原故障处理。
+        if set(rows) != set(IDS) or not io.last_read_timing['config_refresh']:
+            raise RuntimeError('通信恢复时未完成全部24台和配置段回读')
+        return rows
+
+    def observe(self, controller, rows, targets, stage, timely):
+        # 进这里前已执行完整的任务检查，包括力矩、报警、模式、看门狗、限位和开合相位。
+        mismatch = [i for i in IDS if rows[i]['device_goal'] != targets[i]
+                    or rows[i]['profile_velocity'] != controller.io.current_profiles[i]]
+        if mismatch:
+            raise RuntimeError(f'通信恢复时设备目标或速度配置不一致，禁止继续，ID {mismatch}')
+        pending = [i for i in IDS if abs(rows[i]['velocity']) > 1
+                   or rows[i]['velocity_trajectory'] != 0 or rows[i]['position_trajectory'] != targets[i]
+                   or abs(rows[i]['position']-targets[i]) > follow_resume_tolerance(i)]
+        ready = timely and not pending
+        if stage and stage.kind in ('open', 'close', 'rod_close', 'rod_rotate'):
+            _, threshold = controller.opening_follow_thresholds(stage, rows, targets)
+            ready = ready and opening_phase_error(stage, rows, targets) <= threshold
+        if stage and stage.kind == 'rear_push':
+            ready = ready and controller.endpoint_ok(stage, rows)
+        return self.confirm_if_stable(controller, ready, pending)
+
+    def confirm_if_stable(self, controller, ready, pending):
+        # 重读时丢弃旧的继续、推车及切换请求。只接受本次稳定后界面发回的确认。
+        confirmed = False
+        while True:
+            try:
+                command = controller.commands.get_nowait()
+            except queue.Empty:
+                break
+            if self.token is not None and command == ('confirm_link', self.token):
+                confirmed = True
+        self.stable = self.stable+1 if ready else 0
+        if not ready:
+            self.token = None
+        if self.token is None and not self.waiting_for_stability:
+            self.waiting_for_stability = True
+            controller.emit('state', state='link_stabilizing', pending_ids=pending,
+                            text='24台已重新读全，保持目标，等待连续三轮回读正常、姿态稳定。')
+        if self.stable >= FOLLOW_RESUME_SAMPLES and self.token is None:
+            self.waiting_for_stability = False
+            self.token = next(self._tokens)
+            moving = self.previous['state'] == 'moving'
+            action = '确认后继续'+self.previous['text'] if moving else '确认后返回原等待状态'
+            controller.emit('state', state='link_ready', token=self.token, moving=moving,
+                            text=f'24台连续{FOLLOW_RESUME_SAMPLES}轮回读正常并停稳。请检查支撑和净空，{action}。')
+        if confirmed and self.token is not None:
+            init.check_cancel(controller)
+            controller.emit('notice', text='通信已人工确认，恢复丢包前的任务状态。', confirmed_token=self.token)
+            controller.emit('state', **self.previous)
+            return True
+        return False
+
+
 class CartHardware(Hardware):
     """复用已有初始化和组读，只扩展任务所需的24关节目标发送。"""
     operating_modes = CART_OPERATING_MODES
@@ -1966,6 +2047,7 @@ class CartController:
     # 独立准备任务复用推车的控制与监测，但有自己的配置和轨迹。
     uses_rod_plan = True
     manual_commands = ()
+    recover_packet_loss = True
 
     def make_plan(self, initial):
         """预检当前L2顶部套杆流程，返回可逐阶段执行的计划。"""
@@ -2131,6 +2213,8 @@ class CartController:
         return self.stop.is_set() or time.monotonic()-self.last_ui > 2
 
     def emit(self, kind, **values):
+        if kind == 'state' and self.recover_packet_loss and not values['state'].startswith('link_'):
+            self.task_state = values
         event = dict(kind=kind, **values)
         if kind != 'telemetry' and self.event_log:
             try:
@@ -2244,6 +2328,7 @@ class CartController:
             phase_best, phase_progress = 0, 0.
             catch_settled = 0
             cycle_guard = CartCycleGuard()
+            packet_hold = None
             previous_log_seconds = previous_send_seconds = 0.
             last = time.monotonic()
             log = AsyncTextLog(stem.with_suffix('.csv'), newline='')
@@ -2259,7 +2344,15 @@ class CartController:
                              *[f'{key}_{i}' for key in CART_TRACE_FIELDS for i in IDS]])
             while not self.is_set():
                 begin = time.monotonic()
-                rows = self.io.read()
+                try:
+                    rows = self.io.read()
+                except StatusPacketLoss:
+                    if not self.recover_packet_loss or (packet_hold and packet_hold.token is None):
+                        raise
+                    packet_hold = PacketHold(self.task_state)
+                    scale, settled, catch_settled = 0., 0, 0
+                    catch_since = settling_since = None
+                    rows = packet_hold.retry(self, targets, last)
                 now = time.monotonic()
                 dt, last = now-last, now
                 self.last_timing = dict(cycle_s=dt, read_s=now-begin,
@@ -2270,9 +2363,10 @@ class CartController:
                                           targets=targets, rows=rows)
                 log_begin = time.monotonic()
                 self.last_joints = joint_diagnostics(rows, targets)
+                holding = waiting or paused or packet_hold is not None
                 joint_log.record(self.last_joints, now, self.last_feedback['stage'], elapsed,
-                                 waiting or paused, catch_since is not None)
-                writer.writerow([now, stage.name if stage else '', elapsed, waiting or paused,
+                                 holding, catch_since is not None)
+                writer.writerow([now, stage.name if stage else '', elapsed, holding,
                                  dt, now-begin, previous_log_seconds, self.last_timing['previous_send_s'],
                                  json.dumps(getattr(self.io, 'last_read_timing', {}), separators=(',', ':')),
                                  *[targets[i] for i in IDS], *[rows[i]['position'] for i in IDS],
@@ -2285,10 +2379,19 @@ class CartController:
                 # 故障回读先入有界写盘队列，卸力后排空；控制线程不等待磁盘。
                 self.check(rows, targets, initial, stage)
                 cycle_ready = True
-                if stage is not None and not waiting:
+                if packet_hold is not None or (stage is not None and not waiting):
                     was_holding = cycle_guard.holding
                     interval = max(dt, self.last_timing['feedback_age_s'])
                     cycle_ready = cycle_guard.observe(now, interval)
+                    if packet_hold is not None:
+                        # 继续完整回读、写日志和刷新界面。确认当轮也不发目标、不消耗原阶段的确认。
+                        self.emit('telemetry', enabled=sum(r['torque'] == 1 for r in rows.values()),
+                                  progress=elapsed/stage.duration if stage else 0.,
+                                  joints=self.last_joints, monotonic_s=now)
+                        if packet_hold.observe(self, rows, targets, stage, interval <= CYCLE_PAUSE_SECONDS):
+                            packet_hold = None
+                        self.stop.wait(max(0., PERIOD-(time.monotonic()-begin)))
+                        continue
                     if not cycle_ready:
                         scale, dt, settled = 0., 0., 0
                         if interval > CYCLE_PAUSE_SECONDS:

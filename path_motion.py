@@ -398,6 +398,24 @@ def check_feedback(rows, targets, anchors, *, steering=False, aligning=False, tr
             raise RuntimeError(f'{leg} 左右闭合相位偏离，停止执行')
 
 
+class StatusPacketLoss(RuntimeError):
+    """同步读已发出，但接收超时、截断或 CRC 错。调用方默认仍中止。"""
+
+    @staticmethod
+    def matches(failure, sdk):
+        # 只对明确的收包错误开放重读。发送失败、设备报警、错序和有效包格式异常不重试。
+        if failure.get('expected_id') is None or failure.get('packet_error'):
+            return False
+        result = failure.get('result')
+        if failure.get('reason') == 'sdk_receive_failure':
+            # 收到不足7字节时连长度字段都不全，SDK也会返回接收损坏。
+            size = failure.get('received_bytes', -1)
+            return ((result == sdk.COMM_RX_TIMEOUT and size == 0)
+                    or (result == sdk.COMM_RX_CORRUPT and 0 < size < 7))
+        return (failure.get('reason') in ('incomplete_status_packet', 'crc_mismatch')
+                and result == sdk.COMM_RX_CORRUPT)
+
+
 class StatusPacketReader:
     """仅包装组读接收；沿用SDK拆包/CRC，保留其原先丢弃的错误细节。"""
     def __init__(self, packet, sdk, start_address=10):
@@ -647,8 +665,10 @@ class Hardware:
                 voltage = self.last_read_failure.get('input_voltage_v')
                 if voltage is not None:
                     detail += f'；该报警包电压{voltage:.1f}V'
-            raise RuntimeError('状态同步读取失败：'+('设备返回报警状态包' if error else bus.packet.getTxRxResult(result))
-                               +detail+'；本轮剩余数据未采齐，不能据此判断其他舵机掉线。详见events.log')
+            lost = StatusPacketLoss.matches(self.last_read_failure, bus.sdk)
+            exception = StatusPacketLoss if lost else RuntimeError
+            raise exception('状态同步读取失败：'+('设备返回报警状态包' if error else bus.packet.getTxRxResult(result))
+                            +detail+'；本轮剩余数据未采齐，不能据此判断其他舵机掉线。详见events.log')
         rows = {}
         fields = {k: init.FIELDS[k] for k in ('mode', 'drive', 'offset', 'torque', 'error',
                                              'watchdog', 'position', 'velocity')}

@@ -449,7 +449,7 @@ class ObstacleApp(CartApp):
             '第17步后双前腿和前爪目标固定。J1～J3模式3，J4和轮爪模式4。每次点击滚动一段或蹬地一周期。',
             '初次抬臂前须承托机身，先移开车杆。滚动时点击切换会先暂停。切换时固定推车并做好防倾保护。',
             'L4支撑，L3先抬起回正、张爪、落脚。确认L3实际承重后才抬L4。触地过早、悬空或侧倾时勿继续。',
-            '无力、倾角和打滑反馈。暂停保持力矩，结束、Esc、关窗或故障会尝试卸力。'):
+            '无力、倾角和打滑反馈。运行中单次丢包先冻结目标，重读稳定后人工确认。结束、Esc、关窗或持续故障会尝试卸力。'):
             ttk.Label(frame, text=text, wraplength=1020).pack(anchor='w', pady=2)
         pads = ttk.Frame(frame)
         pads.pack(fill='x', pady=(10, 0))
@@ -483,6 +483,7 @@ class ObstacleApp(CartApp):
         self.end_button = ttk.Button(buttons, text='结束并卸力', command=self.end, state='disabled')
         for button in (self.init_button, self.continue_button, self.pause_button, self.end_button):
             button.pack(side='left', padx=3)
+        self.build_link_button(buttons)
         self.build_monitor(frame, frame, OUTPUT.name)
         self.status.set('尚未连接。请先可靠承托机身，点击初始化后会驱动实机。')
 
@@ -507,7 +508,7 @@ class ObstacleApp(CartApp):
         self.joint_status.set('初始化中，表内旧读数不代表当前状态')
         self.controller.start()
 
-    def drive_controls(self, state):
+    def update_drive_buttons(self, state):
         rolling = self.stage_kind == 'rear_push' and state in ('moving', 'paused')
         ready = state in ('done', 'push_ready') and self.stage_kind in ('close', 'rear_push')
         can_switch = (ready or rolling) and not self.controller.gait_error
@@ -536,14 +537,9 @@ class ObstacleApp(CartApp):
         else:
             super().advance()
 
-    def state_controls(self, event):
-        self.state = event['state']
-        self.stage_kind = event.get('stage_kind')
-        self.paused = self.state == 'paused'
-        self.stage_leg = event.get('stage_leg')
-        self.update_actions()
-
     def update_actions(self):
+        if self.state.startswith('link_'):
+            self.switch_pending = False
         label = None
         if self.switch_pending:
             self.status.set('保持中。固定推车并做好防倾保护。确认L4可靠支撑，双前爪抓稳，再抬L3。未走完的滚动段将取消。')

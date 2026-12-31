@@ -18,6 +18,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import initialize_robot as init
 import path_motion as pm
 import cart_motion as cm
+import cart_obstacle as co
+import cart_push as cp
 import gait_motion as gm
 
 
@@ -446,6 +448,85 @@ class CartCycleGuardTests(unittest.TestCase):
         guard.observe(2., .4)
         self.assertFalse(guard.observe(12.1, .4))
         self.assertEqual(len(guard.delays), 1)
+
+
+class CartPacketHoldTests(unittest.TestCase):
+    """核对收包错误分类、人工确认队列及按钮状态，不启动控制循环或串口。"""
+
+    def test_only_receive_loss_is_retryable(self):
+        sdk = SimpleNamespace(COMM_RX_TIMEOUT=-3001, COMM_RX_CORRUPT=-3002)
+        # 实验三张爪阶段，ID13声明13字节而只收到10字节。
+        failure = dict(expected_id=13, result=-3002, reason='incomplete_status_packet',
+                       received_bytes=10, declared_packet_bytes=13, packet_error=0)
+        for change in ({}, dict(reason='crc_mismatch', received_bytes=13),
+                       dict(reason='sdk_receive_failure', received_bytes=4),
+                       dict(reason='sdk_receive_failure', received_bytes=0, result=-3001)):
+            self.assertTrue(pm.StatusPacketLoss.matches(dict(failure, **change), sdk))
+        for change in (dict(packet_error=128), dict(reason='unexpected_status_id'),
+                       dict(reason='status_length_mismatch'), dict(expected_id=None),
+                       dict(reason='transmit_or_group_receive_failure'), dict(result=0)):
+            self.assertFalse(pm.StatusPacketLoss.matches(dict(failure, **change), sdk))
+        self.assertTrue(co.ObstacleController.recover_packet_loss)
+        self.assertTrue(cm.CartController.recover_packet_loss)
+        self.assertFalse(gm.GaitController.recover_packet_loss)
+
+    def test_only_current_confirmation_restores_original_state(self):
+        for controller in (co.ObstacleController('UNCONNECTED', 1000000),
+                           cm.CartController(cm.push_defaults(), 'UNCONNECTED'),
+                           cm.CartController(cm.push_defaults(staged=True), 'UNCONNECTED')):
+            with self.subTest(task=controller.plan_method, staged=controller.config.get('staged_support')):
+                self.check_confirmations(controller)
+
+    def check_confirmations(self, controller):
+        for state in ('planning', 'moving', 'paused', 'waiting', 'align_ready', 'push_ready', 'done'):
+            original = dict(state=state, stage_kind='open', stage_leg=-1, text='双前爪')
+            hold = cm.PacketHold(original)
+            for command in ('continue', 'resume', 'align', 'push', 'roll', 'switch_gait', 'stride'):
+                controller.commands.put(command)
+            for sample in range(3):
+                self.assertFalse(hold.confirm_if_stable(controller, True, []))
+                self.assertEqual(hold.token is not None, sample == 2)
+            old = hold.token
+            controller.commands.put(('confirm_link', old))
+            self.assertFalse(hold.confirm_if_stable(controller, False, [4]))
+            self.assertIsNone(hold.token)
+            for _ in range(3):
+                self.assertFalse(hold.confirm_if_stable(controller, True, []))
+            self.assertNotEqual(old, hold.token)
+            controller.commands.put(('confirm_link', old))
+            self.assertFalse(hold.confirm_if_stable(controller, True, []))
+            controller.commands.put(('confirm_link', hold.token))
+            self.assertTrue(hold.confirm_if_stable(controller, True, []))
+            self.assertEqual(controller.task_state, original)
+            self.assertTrue(controller.commands.empty())
+        self.assertIsNone(controller.io.bus)
+
+    def test_link_button_excludes_motion_commands(self):
+        for window, actions in ((cp.CartApp, ('align', 'push')), (co.ObstacleApp, ('roll', 'switch'))):
+            with self.subTest(window=window.__name__):
+                app = object.__new__(window)
+                app.controller = SimpleNamespace(stop=threading.Event(), commands=queue.Queue(), gait_error='')
+                app.torque, app.joint_status = Mock(), Mock()
+                app.switch_pending = True
+                buttons = {name: {} for name in ('link', 'continue', 'pause', *actions)}
+                for name, values in buttons.items():
+                    setattr(app, name+'_button', SimpleNamespace(configure=values.update))
+                app.state_controls(dict(state='link_retry'))
+                self.assertTrue(all(b['state'] == 'disabled' for b in buttons.values()))
+                for moving, label in ((True, '确认稳定，继续本段'), (False, '确认通信，返回等待')):
+                    ready = dict(state='link_ready', token=7, moving=moving)
+                    app.state_controls(ready)
+                    self.assertEqual(buttons['link'], dict(state='normal', text=label))
+                    self.assertTrue(all(b['state'] == 'disabled' for k,b in buttons.items() if k != 'link'))
+                    app.state_controls(dict(state='link_stabilizing'))
+                    app.confirm_link()
+                    self.assertTrue(app.controller.commands.empty())
+                    app.state_controls(dict(ready, token=8))
+                    app.confirm_link()
+                    app.confirm_link()
+                    self.assertEqual(app.controller.commands.get_nowait(), ('confirm_link', 8))
+                    self.assertTrue(app.controller.commands.empty())
+                    self.assertEqual(buttons['link']['state'], 'disabled')
 
 
 class CartOpeningPhaseTests(unittest.TestCase):

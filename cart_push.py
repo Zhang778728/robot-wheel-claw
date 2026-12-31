@@ -17,8 +17,11 @@ class CartApp:
     轨迹计算和执行在cart_motion.CartController中。调整参数时优先修改下方
     labels对应的配置键或cart_geometry.json默认值，不要改表格显示的实测值。
     """
+    link_button = None  # 独立步态窗口只共用阶段确认和监测。
+
     def __init__(self, root, port, baud, staged=False):
         self.root, self.port, self.baud = root, port, baud
+        self.state = 'idle'
         self.controller = None
         self.closing = False
         self.error = ''
@@ -110,7 +113,7 @@ class CartApp:
         entry.pack(side='left',padx=6)
         self.entries.append(entry)
         ttk.Label(drive,text=f'初始化前填写 1～{PUSH_STEP_MM}，填 0 仅抓杆。推行速度 {PUSH_SPEED_SCALE:g} 倍，每点一次推一段。').pack(side='left')
-        ttk.Label(controls,text='无接触力、倾角和打滑反馈。暂停仅保持当前目标。结束、Esc、关窗或故障会尝试卸力，须提前承托机身。',wraplength=1000).pack(anchor='w',pady=(2,10))
+        ttk.Label(controls,text='无接触力、倾角和打滑反馈。运行中单次丢包先保持目标，重读停稳后须人工确认。结束、Esc、关窗或严重故障会尝试卸力，须提前承托机身。',wraplength=1000).pack(anchor='w',pady=(2,10))
         buttons = ttk.Frame(controls)
         buttons.pack(fill='x')
         self.init_button = ttk.Button(buttons, text='1 初始化并预检', command=self.initialize)
@@ -127,7 +130,13 @@ class CartApp:
             button.pack(side='left',padx=3)
         self.end_button = ttk.Button(buttons, text='结束并卸力', command=self.end, state='disabled')
         self.end_button.pack(side='left', padx=3)
+        self.build_link_button(buttons)
         self.build_monitor(frame, controls, 'cart_push')
+
+    def build_link_button(self, buttons):
+        self.link_token = None
+        self.link_button = ttk.Button(buttons, text='确认通信恢复', command=self.confirm_link, state='disabled')
+        self.link_button.pack(side='left', padx=(28, 3))
 
     def build_monitor(self, frame, controls, log_folder):
         """共用实机回读、界面心跳和结束卸力，任务按钮由各入口创建。"""
@@ -209,16 +218,41 @@ class CartApp:
         self.drive_controls('pending')
         self.controller.commands.put(command)
 
+    def confirm_link(self):
+        if self.state == 'link_ready' and self.link_token is not None and not self.controller.stop.is_set():
+            self.drive_command(('confirm_link', self.link_token))
+
     def drive_controls(self, state):
+        if self.link_button is None:
+            return
+        if state != 'link_ready':
+            self.link_token = None
+            self.link_button.configure(state='disabled', text='确认通信恢复')
+        self.update_drive_buttons(state)
+
+    def update_drive_buttons(self, state):
         for button,enabled in ((self.align_button,'align_ready'),(self.push_button,'push_ready'),
                                (self.pause_button,'moving')):
             button.configure(state='normal' if state==enabled else 'disabled')
 
     def state_controls(self, event):
-        self.paused=event['state']=='paused'
+        self.state = event['state']
+        self.stage_kind = event.get('stage_kind')
+        self.stage_leg = event.get('stage_leg')
+        self.paused = self.state == 'paused'
+        if self.state == 'link_retry':
+            self.torque.set('通信中断，力矩状态待重新回读')
+            self.joint_status.set('表内为丢包前最后一次完整回读，当前状态待核对')
+        if self.state == 'link_ready' and not self.controller.stop.is_set():
+            self.link_token = event['token']
+            label = '确认稳定，继续本段' if event['moving'] else '确认通信，返回等待'
+            self.link_button.configure(text=label, state='normal')
+        self.update_actions()
+
+    def update_actions(self):
         self.continue_button.configure(text='确认稳定 / 恢复本段' if self.paused else '2 确认稳定 / 继续下一阶段',
-                                       state='normal' if event['state'] in ('waiting','paused') else 'disabled')
-        self.drive_controls(event['state'])
+                                       state='normal' if self.state in ('waiting','paused') else 'disabled')
+        self.drive_controls(self.state)
 
     def advance(self):
         self.continue_button.configure(state='disabled')
@@ -269,6 +303,8 @@ class CartApp:
                 elif kind == 'joint_summary':
                     self.append(f'关节诊断结束，共{e["samples"]}轮回读；各关节峰值与最低电压已写入events.log。')
                 elif kind == 'error':
+                    self.drive_controls('error')
+                    self.continue_button.configure(state='disabled')
                     self.joint_status.set('任务异常：表内为最近完整回读，不能视为当前状态；详见日志时间戳')
                     self.error = e['text']
                     self.status.set('中止：'+self.error)

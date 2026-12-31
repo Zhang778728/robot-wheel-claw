@@ -422,6 +422,7 @@ def opening_thresholds(stage, rows, targets, wheel_ids):
 
 
 class GaitController(CartController):
+    recover_packet_loss = False  # 独立步态入口没有通信恢复确认流程。
     max_opening_deg = 110.
     motion_speed_scale = GAIT_SPEED_SCALE
     output_dir = ROOT / 'matlab_sim/output/diagonal_gait'
