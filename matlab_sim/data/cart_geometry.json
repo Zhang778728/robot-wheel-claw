@@ -14,7 +14,7 @@
     0
   ],
   "rod_body_origin_height_after_prepare_mm": 400,
-  "rod_z_compensation_mm": 60,
+  "rod_z_compensation_mm": 55,
   "body_lower_mm": 10.0,
   "body_back_mm": 20.0,
   "body_right_mm": 20.0,

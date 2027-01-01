@@ -3,13 +3,14 @@
 import argparse
 import json
 import math
+import queue
+import re
+import threading
 import time
 import tkinter as tk
 from tkinter import ttk, messagebox
 
 import numpy as np
-from scipy.interpolate import CubicHermiteSpline
-from scipy.ndimage import gaussian_filter1d
 
 import cart_motion as cm
 from cart_push import CartApp
@@ -79,6 +80,10 @@ NAMES = (
 PARAMS = tuple(CAD["trial_candidate"][key] for key in KEYS)
 PHASE_LABELS = ("① L2 空载接杆", "② L2 单爪支撑", "③ L1 接杆、L2 持杆", "④ 双爪直立", "⑤ 推行前及推行")
 Z_FIELDS = ((None, "z1_l2"), (None, "z2_l2"), ("z3_l1", "z3_l2"), ("z4_l1", "z4_l2"), ("z5_l1", "z5_l2"))
+CAL_STEPS = (7, 11, 14, 16, 17)  # 1-based, before closing or starting the drive
+CAL_FRAMES = 5
+CAL_MODES = ("仅记录", "剩余高度差", "已验证总量", "实测机身系Z")
+CAL_BATCH = re.compile(r"[\w-]{1,32}")
 KINDS = ["body"] * 3 + [
     "rod_top_lift",
     "rod_top_traverse",
@@ -180,6 +185,7 @@ def configuration(params=PARAMS, *, z=None, speed=4.0, distance=0.0):
         trial_params=list(params),
         trial_z=table,
         trial_speed=speed,
+        l1_grasp_enabled=True,
         push_distance_mm=distance,
         auto_l2_sequence=False,
     )
@@ -241,39 +247,6 @@ def adjusted_samples(stage, i, c, rows, current, model):
     return result
 
 
-def timed_curves(stage, rows, profiles):
-    """保留相同几何节点和单调性。按各轴速度需求重分配时间，再解析检查三次曲线极值。"""
-    u = stage.curves[0].x
-    deg = cm.TICK_DEG
-    # 约 140 ms 的读周期预算，给 38 tick 超前量保留余量。运行时仍逐轮检查。
-    vmax = np.array([min(profiles[j] * cm.VELOCITY_UNIT, 36 * deg / 0.14) for j in cm.IDS])
-    slopes = np.array([curve(u, 1) for curve in stage.curves])
-    density = np.max(abs(slopes) * deg / vmax[:, None], axis=0)
-    best = (math.inf, None, None)
-    for blend in (0.0, 0.5, 0.8, 0.94):
-        rel = 1 - blend + blend * gaussian_filter1d(density, max(2.0, len(u) * 0.012)) / max(density.mean(), 1e-8)
-        t = np.r_[0.0, np.cumsum(np.diff(u) * (rel[1:] + rel[:-1]) / 2)]
-        rel /= t[-1]
-        t /= t[-1]
-        curves = []
-        duration = 0.5
-        for j, curve in enumerate(stage.curves):
-            # 斜率限制为两侧割线的 3 倍，避免重定时过冲。
-            values = curve(u)
-            sec = abs(np.diff(values) / np.diff(t))
-            cap = 3 * np.r_[0, np.minimum(sec[1:], sec[:-1]), 0]
-            s = CubicHermiteSpline(t, values, np.clip(slopes[j] / rel, -cap, cap))
-            curves.append(s)
-            duration = max(
-                duration, cm.derivative_max(s, 1) * deg / vmax[j], math.sqrt(cm.derivative_max(s, 2) * deg / 54.0)
-            )
-        if duration < best[0]:
-            best = duration, curves, t
-    duration, stage.curves, t = best
-    stage.geometry_config["_time_knots"] = t.tolist()
-    stage.duration = duration * 1.05
-
-
 def check_adjusted(stage, i, previous, rows, model):
     if stage.sample(0.0) != previous or stage.sample(stage.duration) != stage.goal:
         raise ValueError(f"第{i+1}段起止目标不连续")
@@ -317,7 +290,12 @@ def build_trial(c, initial, rows, model, *, retime=True):
     current = dict(initial)
     output = []
     for i, original in enumerate(stages):
-        cfg = dict(original.geometry_config, _z_start=z[i - 1].tolist() if i else [0.0, 0.0], _z_end=z[i].tolist())
+        cfg = dict(original.geometry_config, _trial_step=i+1,
+                   _z_start=z[i - 1].tolist() if i else [0.0, 0.0], _z_end=z[i].tolist())
+        if i + 1 in CAL_STEPS:
+            # Same uncorrected, unrounded endpoint as adjusted_samples, including body motion.
+            q0 = model.angles({j: float(curve(1.0)) for j, curve in zip(cm.IDS, original.curves)})
+            cfg["_cal_z0_mm"] = [float(model.fk(k, q0[k])[2]) for k in (0, 1)]
         if original.leg in (0, 1):
             cfg["rod_z_compensation_mm"] = float(z[i, original.leg])
         samples = adjusted_samples(original, i, c, rows, current, model)
@@ -355,7 +333,7 @@ def build_trial(c, initial, rows, model, *, retime=True):
             profiles = cm.stage_profiles(
                 c["_base_profiles"], c["_rotate_profiles"], stage.kind, stage.leg, cfg, rows
             )
-            timed_curves(stage, rows, profiles)
+            cm.timed_curves(stage, profiles)
         check_adjusted(stage, i, current, rows, model)
         output.append(stage)
         current = stage.goal
@@ -371,6 +349,128 @@ def build_trial(c, initial, rows, model, *, retime=True):
     return output
 
 
+def calibration_labels(phase, applied, reference, entries):
+    """One supervised target per arm, never one per telemetry frame."""
+    labels = {}
+    for k, key in enumerate(Z_FIELDS[phase]):
+        if key is None:
+            continue
+        mode, text = entries[k]
+        value = None if not text.strip() else float(text)
+        if mode not in CAL_MODES or (mode == CAL_MODES[0]) != (value is None):
+            raise ValueError("仅记录时留空，填写毫米数时请选择测量依据")
+        current = applied[k]
+        total = value
+        if mode == "剩余高度差":
+            total = current + value
+        elif mode == "实测机身系Z":
+            total = current + (reference[k] - value)
+        if total is not None and not math.isfinite(total):
+            raise ValueError("标定值须为有限数字")
+        labels[key] = dict(mode=mode, input_mm=value, reference_mm=reference[k],
+                           applied_mm=current, target_mm=total)
+    return labels
+
+
+def calibration_sample(session, step, frames, labels, config):
+    # Capture the same five complete frames for both sides. Keep the ticks for replay.
+    samples = []
+    for stamp, joints in frames:
+        ticks = {j["id"]: j["actual_tick"] for j in joints}
+        amps = {j["id"]: j["current_a"] for j in joints}
+        angles = KIN.angles(ticks)
+        samples.append(dict(monotonic_s=stamp, ticks=ticks, current_a=amps,
+                            encoder_deg={i: v * cm.TICK_DEG for i, v in ticks.items()},
+                            joint_deg=angles.tolist()))
+    phase = CAL_STEPS.index(step)
+    for k, key in enumerate(Z_FIELDS[phase]):
+        if key is None:
+            continue
+        _, j2, j3, _ = cm.init.LEGS[f"L{k+1}"]
+        features = []
+        for row in samples:
+            # Z = -a2 cos(q2) - L cos(q2+q3) + const. Mechanical angles in radians.
+            q2, q3 = np.deg2rad(row["joint_deg"][k][1:3])
+            dz3 = KIN.length * math.sin(q2 + q3)
+            dz2 = KIN.a2 * math.sin(q2) + dz3
+            features.append([dz2 * row["current_a"][j2], dz3 * row["current_a"][j3]])
+        labels[key]["features"] = np.mean(features, axis=0).tolist()
+    return dict(session=session, step=step, recorded_at=time.time(), labels=labels, frames=samples,
+                speed=config["trial_speed"], trial_z=config["trial_z"], distance_mm=config["push_distance_mm"])
+
+
+def fit_calibration(points):
+    """Fit one static load case. Reject poorly supported slopes using held-out runs."""
+    x = np.array([p["features"] for p in points])
+    y = np.array([p["target_mm"] for p in points], dtype=float)
+    result = dict(n=len(points), mean_mm=float(y.mean()), model="phase_mean",
+                  status="不足 6 次独立标定")
+    if len(y) < 6:
+        return result
+
+    def solve(a, b):
+        scale = a.std(axis=0)
+        if np.min(scale) < 1e-6:
+            return None
+        centered = (a - a.mean(axis=0)) / scale
+        if np.linalg.cond(centered) > 30:
+            return None
+        slopes = np.linalg.lstsq(centered, b - b.mean(), rcond=None)[0] / scale
+        return np.r_[b.mean() - a.mean(axis=0) @ slopes, slopes]
+
+    result["status"] = "电流或姿态变化不足，无法区分两关节影响"
+    coeff = solve(x, y)
+    if coeff is None:
+        return result
+    errors, baseline = [], []
+    for i in range(len(y)):
+        keep = np.arange(len(y)) != i
+        test = solve(x[keep], y[keep])
+        if test is None:
+            return result
+        errors.append(abs(y[i] - np.r_[1.0, x[i]] @ test))
+        baseline.append(abs(y[i] - y[keep].mean()))
+    result.update(loo_mae_mm=float(np.mean(errors)), mean_loo_mae_mm=float(np.mean(baseline)))
+    if result["loo_mae_mm"] >= result["mean_loo_mae_mm"]:
+        result["status"] = "逐次留出误差未优于分组均值"
+        return result
+    result.update(model="static_linear", status="仅供复核", coefficients=coeff.tolist(),
+                  feature_min=x.min(axis=0).tolist(), feature_max=x.max(axis=0).tolist(),
+                  formula_mm=f"{coeff[0]:.8g} {coeff[1]:+.8g}*X2 {coeff[2]:+.8g}*X3")
+    return result
+
+
+def save_calibration(folder, batch, sample):
+    """Called outside hardware and GUI loops. Publish data and estimates together."""
+    if not CAL_BATCH.fullmatch(batch):
+        raise ValueError("批次限 1～32 个汉字、字母、数字、下划线或短横线")
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f"calibration_{batch}.json"
+    spec = dict(version=1, model=KIN.model_id, params=list(PARAMS),
+                a2_mm=KIN.a2, length_mm=KIN.length, steps=list(CAL_STEPS))
+    data = dict(spec=spec, runs={}, features="Xj = mean((dZ_mm/dqj_rad) * Ij_A), j=2,3",
+                formula="C_mm = b0 + b2*X2 + b3*X3", fits={})
+    if path.exists():
+        data = json.loads(path.read_text(encoding="utf8"))
+        if data["spec"] != spec:
+            raise ValueError("同名批次的模型或轨迹已变更，请换批次")
+    # Re-saving a stop replaces its labels. Neither repeats nor five frames inflate n.
+    runs = data["runs"]
+    runs.setdefault(sample["session"], {})[str(sample["step"])] = sample
+    fits = {}
+    for step, keys in zip(CAL_STEPS, Z_FIELDS):
+        for key in filter(None, keys):
+            values = [run[str(step)]["labels"][key] for run in runs.values() if str(step) in run]
+            points = [p for p in values if p["target_mm"] is not None]
+            if points:
+                fits[key] = fit_calibration(points)
+    data["fits"] = fits
+    temp = path.with_suffix(".tmp")
+    temp.write_text(json.dumps(data, ensure_ascii=False, allow_nan=False, indent=2), encoding="utf8")
+    temp.replace(path)
+    return path, fits
+
+
 class TrialController(cm.CartController):
     output_dir = cm.ROOT / "matlab_sim/output/cart_trial"
     plan_method = "cart_cad_staged_z"
@@ -381,6 +481,10 @@ class TrialController(cm.CartController):
         self.segment_started = None
         self.segment_elapsed = 0.0
         self.segment_name = ""
+        self.cal_session = str(time.time_ns())
+        self.cal_refs = {}
+        self.cal_waiting = False
+        self.cal_window = (None, ())
         self.ready_text = "预检通过。检查初始杆位、可靠承托和四足净空，点击继续仅执行下蹲。"
         self.done_text = "已到试验终点，保持力矩。卸力前承托机身并固定小车。"
 
@@ -389,6 +493,8 @@ class TrialController(cm.CartController):
             values["original_motion_limits"] = values.pop("motion_limits")
             values["trial_requested_speedup"] = self.config["trial_speed"]
         if kind == "state":
+            self.cal_waiting = values["state"] in ("waiting", "align_ready", "push_ready", "done")
+            self.cal_window = (None, ())
             if values["state"] == "align_ready":
                 right, left = self.config["trial_z"][4]
                 values["text"] = (f"确认双爪抓稳、后轮接地且机身无前倾，再点击后轮对正。"
@@ -409,13 +515,38 @@ class TrialController(cm.CartController):
                 )
                 self.segment_name = ""
                 self.segment_elapsed = 0.0
+        if kind in ("error", "released"):
+            self.cal_waiting = False
+            self.cal_window = (None, ())
         super().emit(kind, **values)
+
+    def check(self, rows, targets, initial, stage):
+        super().check(rows, targets, initial, stage)
+        if not self.config.get("cal_batch") or not self.cal_waiting or not stage:
+            return
+        step = stage.geometry_config.get("_trial_step")
+        if step not in CAL_STEPS:
+            return
+        previous, frames = self.cal_window
+        stamp = self.last_feedback["monotonic_s"]
+        if (self.last_timing["cycle_s"] > cm.CYCLE_PAUSE_SECONDS or targets != stage.goal
+                or any(abs(r["velocity"]) > 1 or r.get("current_raw") is None
+                       or r.get("device_goal") != targets[i] or r.get("velocity_trajectory") != 0
+                       or r.get("position_trajectory") != targets[i] for i, r in rows.items())
+                or not self.endpoint_ok(stage, rows)):
+            self.cal_window = (step, ())
+            return
+        if step != previous or (frames and stamp - frames[-1][0] > cm.CYCLE_PAUSE_SECONDS):
+            frames = ()
+        # joint_diagnostics creates a fresh list per cycle. No bus or disk access here.
+        self.cal_window = (step, (*frames, (stamp, self.last_joints))[-CAL_FRAMES:])
 
     def make_plan(self, initial):
         c = dict(
             self.config, _base_profiles=dict(self.io.base_profiles), _rotate_profiles=dict(self.io.rotate_profiles)
         )
         stages = build_trial(c, initial, self.io.initial_rows, self.model)
+        self.cal_refs = {n: stages[n-1].geometry_config["_cal_z0_mm"] for n in CAL_STEPS if n <= len(stages)}
         reference = sum(s.geometry_config["_trial_reference_s"] for s in stages)
         duration = sum(s.duration for s in stages)
         for stage in stages:
@@ -454,7 +585,7 @@ class TrialApp(CartApp):
         self.root, self.port, self.baud = root, port, baud
         self.controller, self.closing, self.error, self.state = None, False, "", "idle"
         root.title("轮爪机器人 · CAD 推车分段试验【实机】")
-        root.geometry("1120x880")
+        root.geometry("1120x940")
         frame = ttk.Frame(root, padding=12)
         frame.pack(fill="both", expand=True)
         ttk.Label(frame, text="推车分段试验    /    24 舵机    /    每段人工确认", font=("", 14, "bold")).pack(
@@ -497,14 +628,121 @@ class TrialApp(CartApp):
         ttk.Label(panel, text="实际速度受设备上限、回读及停稳等待影响。").grid(
             row=4, column=3, columnspan=2, padx=(32, 0), sticky="w"
         )
+        ttk.Label(panel, text="标定批次（同工况复用，留空关闭）").grid(row=5, column=3, padx=(32, 0), sticky="w")
+        self.batch = ttk.Entry(panel, width=14)
+        self.batch.grid(row=5, column=4)
+        self.entries.append(self.batch)
         self.build_cart_buttons(frame)
+        self.build_calibration(frame)
         self.build_monitor(frame, frame, TrialController.output_dir.name)
         self.status.set("尚未连接。先核对支撑和净空，点击初始化会驱动实机。")
+
+    def build_calibration(self, frame):
+        self.cal_key = None
+        self.saving = False
+        self.saved = queue.SimpleQueue()
+        self.cal_inputs = []
+        self.cal_arms = []
+        bar = ttk.Frame(frame)
+        bar.pack(fill="x", pady=(6, 0))
+        self.cal_hint = tk.StringVar(value="标定未启用")
+        ttk.Label(bar, textvariable=self.cal_hint, width=21).pack(side="left")
+        for arm in ("L1", "L2"):
+            arm_label = ttk.Label(bar, text=arm)
+            arm_label.pack(side="left", padx=(10, 2))
+            self.cal_arms.append(arm_label)
+            mode = ttk.Combobox(bar, values=CAL_MODES, width=11, state="disabled")
+            mode.current(0)
+            mode.pack(side="left")
+            value = ttk.Entry(bar, width=8, state="disabled")
+            value.pack(side="left", padx=4)
+            ttk.Label(bar, text="mm").pack(side="left")
+            self.cal_inputs.append((mode, value))
+        self.save_button = ttk.Button(bar, text="保存本点并拟合", command=self.record_calibration, state="disabled")
+        self.save_button.pack(side="left", padx=12)
+        ttk.Label(frame, text="高度差 = Z₀ − 实测轮心 Z（相对机身原点，偏低填正，勿填离地高度）。杆限制轮心时请仅记录或填已验证总量。保存不驱动舵机。").pack(anchor="w")
+        self.cal_result = tk.StringVar(value="标定点在第 7、11、14、16、17 段。同一次初始化内重存会替换该点的两侧记录。结果不自动应用。")
+        ttk.Label(frame, textvariable=self.cal_result, wraplength=1080).pack(anchor="w")
+
+    def poll(self):
+        if not self.saved.empty():
+            text = self.saved.get()
+            self.saving = False
+            self.cal_result.set(text)
+            self.append(text)
+        self.refresh_calibration()
+        super().poll()
+
+    def refresh_calibration(self):
+        c = self.controller
+        step, frames = (None, ())
+        if c and not c.stop.is_set() and not self.error:
+            step, frames = c.cal_window
+        key = (c.cal_session, step) if step else None
+        if key != self.cal_key:
+            self.cal_key = key
+            keys = Z_FIELDS[CAL_STEPS.index(step)] if step else (None, None)
+            for k, (field, (mode, value)) in enumerate(zip(keys, self.cal_inputs)):
+                ref = f" Z₀ {c.cal_refs[step][k]:.2f}" if field else ""
+                self.cal_arms[k].configure(text=f"L{k+1}{ref}")
+                mode.configure(state="readonly" if field else "disabled")
+                mode.current(0)
+                value.configure(state="normal")
+                value.delete(0, "end")
+                if not field:
+                    value.configure(state="disabled")
+        if step:
+            self.cal_hint.set(f"{PHASE_LABELS[CAL_STEPS.index(step)][0]} 第{step}段 · 回读 {len(frames)}/{CAL_FRAMES}")
+        else:
+            active = c and not c.stop.is_set() and c.cal_waiting and c.config.get("cal_batch")
+            self.cal_hint.set("等待标定点" if active else "标定未就绪")
+        ready = (len(frames) == CAL_FRAMES and time.monotonic() - frames[-1][0] <= cm.CYCLE_PAUSE_SECONDS)
+        self.save_button.configure(state="normal" if ready and not self.saving else "disabled")
+
+    def record_calibration(self):
+        c = self.controller
+        step, frames = c.cal_window
+        if (self.saving or c.stop.is_set() or self.error or self.cal_key != (c.cal_session, step)
+                or len(frames) != CAL_FRAMES or time.monotonic() - frames[-1][0] > cm.CYCLE_PAUSE_SECONDS):
+            self.cal_result.set("当前标定点未就绪，请等待停稳后重新核对。")
+            return
+        try:
+            phase = CAL_STEPS.index(step)
+            entries = [(mode.get(), value.get()) for mode, value in self.cal_inputs]
+            labels = calibration_labels(phase, c.config["trial_z"][phase], c.cal_refs[step], entries)
+        except ValueError as exc:
+            self.cal_result.set(f"未保存。{exc}")
+            return
+        self.saving = True
+        self.save_button.configure(state="disabled")
+        self.cal_result.set("正在保存本点……")
+
+        def worker():
+            try:
+                sample = calibration_sample(c.cal_session, step, frames, labels, c.config)
+                path, fits = save_calibration(c.output_dir, c.config["cal_batch"], sample)
+                parts = [f"{path.name} 第{step}段已保存"]
+                for key, label in labels.items():
+                    if label["target_mm"] is None:
+                        parts.append(f"{key} 仅记录")
+                    else:
+                        fit = fits[key]
+                        summary = fit.get("formula_mm", f"均值 {fit['mean_mm']:+.2f} mm，{fit['status']}")
+                        parts.append(f"{key} ({fit['n']}次) {summary}")
+                self.saved.put("  /  ".join(parts))
+            except Exception as exc:
+                self.saved.put(f"未保存标定。{exc}")
+
+        threading.Thread(target=worker, name="cart-calibration").start()
 
     def initialize(self):
         try:
             inputs = {key: float(v.get()) for key, v in self.values.items()}
             c = configuration(z=inputs, speed=inputs["speed"], distance=inputs["distance"])
+            batch = self.batch.get().strip()
+            if batch and not CAL_BATCH.fullmatch(batch):
+                raise ValueError("标定批次限 1～32 个汉字、字母、数字、下划线或短横线")
+            c["cal_batch"] = batch
             self.controller = TrialController(c, self.port, self.baud)
         except Exception as exc:
             messagebox.showerror("推车参数错误", str(exc))

@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import queue
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -531,10 +532,80 @@ class CartPacketHoldTests(unittest.TestCase):
 
 class CartTrialTests(unittest.TestCase):
     """独立推车试验的逆解、分段补偿与限速契约。仅使用固定参数，不开串口。"""
+    def test_wheel_cylinder_separation(self):
+        a, b = np.eye(4), np.eye(4)
+        for center, gap in [([0,0,53],5), ([0,0,52],4), ([125,0,0],5), ([124,0,0],4)]:
+            b[:3,3] = center
+            self.assertAlmostEqual(cm.wheel_cylinder_gap(a,b,60,24),gap)
+        b[:3,:3] = [[0,0,1],[0,1,0],[-1,0,0]]
+        b[:3,3] = [0,0,89]
+        self.assertAlmostEqual(cm.wheel_cylinder_gap(a,b,60,24),5)
+        self.assertAlmostEqual(cm.wheel_cylinder_gap(b,a,60,24),5)
+
+    def test_push_speedup_respects_device_limit(self):
+        base = {0:9, 1:9, 10:4}
+        rows = {i:dict(velocity_limit=limit) for i,limit in [(0,15),(1,25),(10,30)]}
+        cfg = dict(cm.push_defaults(), push_speedup=2)
+        cm.validate_config(cfg)
+        self.assertEqual(cm.stage_profiles(base,base,'encoder_move',-1,cfg,rows), {0:15,1:18,10:8})
+        self.assertEqual(cm.stage_profiles(base,base,'body',-1,cm.push_defaults(),rows), base)
+        with self.assertRaises(ValueError):
+            cm.validate_config(dict(cfg,push_speedup=2.1))
+
+    def test_encoder_step_uses_absolute_degrees(self):
+        current = {0: 1295, 1: 1477, 3: 2048, 4: 1509}
+        self.assertEqual(cm.encoder_step_target(0, 113.82, 115, current), 1308)
+        self.assertEqual(cm.encoder_step_target(1, None, 135, current), 1536)
+        self.assertEqual(cm.encoder_step_target(3, 180, 540, current), 6144)
+        self.assertEqual(cm.encoder_step_target(4, None, -90, current), -1024)
+        for args in [(0, 114, 115), (3, -180, 181), (0, None, 113.82),
+                     (0, None, math.nan), (24, None, 30), (True, None, 30)]:
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                cm.encoder_step_target(*args, current)
+
+    def test_encoder_group_targets(self):
+        initial = {i: 2048 for i in cm.IDS}
+        current = dict(initial)
+        current[0] = 1295
+        one = (0, 113.82, 115)
+        group = [one, (1, None, 135), (3, 180, 540)]
+        expected = {0: 1308, 1: 1536, 3: 6144}
+        self.assertEqual(cm.encoder_step_targets(one, current, initial), {0: 1308})
+        self.assertEqual(cm.encoder_step_targets(group, current, initial), expected)
+        self.assertEqual(cm.encoder_step_targets(group[::-1], current, initial), expected)
+        self.assertEqual(current[0], 1295)
+        for bad in ([], [one, one], [one, (1, 90, 135)], [one, (2, 120)]):
+            with self.subTest(step=bad), self.assertRaises(ValueError):
+                cm.encoder_step_targets(bad, current, initial)
+
+    def test_encoder_group_checks_combined_opening(self):
+        initial = {i: 2048 for i in cm.IDS}
+        pair = [(4, None, 90), (5, None, 270)]
+        self.assertEqual(cm.encoder_step_targets(pair, initial, initial), {4: 1024, 5: 3072})
+        for bad in ([pair[0]], [(4, None, 250), (5, None, 250)], [(22, None, 250)]):
+            with self.subTest(step=bad), self.assertRaises(ValueError):
+                cm.encoder_step_targets(bad, initial, initial)
+        stage = SimpleNamespace(kind='encoder_move', leg=-1, active=(0, 4, 5, 10))
+        self.assertEqual([leg for leg, _ in cm.opening_pairs(stage)], ['L1', 'L2'])
+
+    def test_cart_push_stops_before_l1_grasp(self):
+        for staged in (False, True):
+            with self.subTest(staged=staged):
+                c = cm.push_defaults(staged)
+                self.assertTrue(c['upright_grasp'])
+                self.assertFalse(c['l1_grasp_enabled'])
+                self.assertEqual(c['push_distance_mm'], 0)
+                cm.validate_config(dict(c, l1_fold_j1_deg=120))
+                with self.assertRaises(ValueError):
+                    cm.validate_config(dict(c, push_distance_mm=1))
+                with self.assertRaises(ValueError):
+                    cm.validate_config(dict(c, **({'support_rise_mm': 9} if staged else {'l1_lift_gather_height_mm': 41})))
+
     def test_trial_configuration_isolated(self):
         import cart_trial as trial
         before=cm.push_defaults()
         c=trial.configuration()
+        self.assertTrue(c['l1_grasp_enabled'])
         self.assertEqual(c['rod_z_compensation_mm'],0)
         self.assertEqual(c['trial_z'],[[0.,0.]]*5)
         self.assertEqual(c['trial_speed'],4)
@@ -544,6 +615,40 @@ class CartTrialTests(unittest.TestCase):
         for key,value in (('z1_l2',math.nan),('z2_l2',1000)):
             with self.assertRaises(ValueError):
                 trial.configuration(z={key:value})
+
+    def test_calibration_label_modes(self):
+        import cart_trial as t
+        data = (2, [1., 4.], [220., 220.])
+        x = t.calibration_labels(*data, [("实测机身系Z","218.5"), ("剩余高度差","-1")])
+        self.assertEqual([p["target_mm"] for p in x.values()], [2.5, 3.])
+        x = t.calibration_labels(*data, [("仅记录",""), ("已验证总量","3")])
+        self.assertEqual([p["target_mm"] for p in x.values()], [None, 3.])
+        for invalid in [("仅记录","0"), ("实测机身系Z",""), ("剩余高度差","nan"), ("已验证总量","inf")]:
+            with self.assertRaises(ValueError):
+                t.calibration_labels(*data, [invalid, ("仅记录","")])
+
+    def test_calibration_storage_and_leave_one_run_out(self):
+        import cart_trial as t
+        t.TrialController.output_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=t.TrialController.output_dir) as folder:
+            def save(session, x, y):
+                record = dict(session=str(session), step=7, labels={"z1_l2": dict(features=x, target_mm=y)})
+                return t.save_calibration(Path(folder), "A", record)
+            with self.assertRaises(ValueError):
+                t.save_calibration(Path(folder), "../invalid", {})
+            save(0, [1., 2.], 500)
+            save("unknown", [0., 0.], None)
+            for i, (a, b) in enumerate(((1,2),(2,4),(-1,1),(2,-1),(4,3),(0,6))):
+                path, fits = save(i, [a,b], 3 + .5*a - .2*b)
+                self.assertEqual(fits["z1_l2"]["n"], i+1)
+                if i < 5:
+                    self.assertEqual(fits["z1_l2"]["model"], "phase_mean")
+            fit = json.loads(path.read_text(encoding="utf8"))["fits"]["z1_l2"]
+            np.testing.assert_allclose(fit["coefficients"], [3,.5,-.2])
+            self.assertLess(fit["loo_mae_mm"], 1e-8)
+            for fn in (lambda n: [n,2*n], lambda n: [n,n*n]):
+                result = t.fit_calibration([dict(features=fn(n),target_mm=1.) for n in range(8)])
+                self.assertEqual(result["model"], "phase_mean")
 
     def test_per_leg_corrections_and_limits(self):
         import cart_trial as trial
@@ -578,6 +683,40 @@ class CartTrialTests(unittest.TestCase):
         for index,k,expected in ((6,1,12),(10,1,4),(13,0,3),(13,1,6),(15,0,4),(16,0,5)):
             pose=trial.KIN.angles(stages[index].goal)[k]
             self.assertAlmostEqual(trial.KIN.fk(k,pose)[2]-z0,expected,delta=.8)
+            self.assertAlmostEqual(controller.cal_refs[index+1][k],z0+(10 if index==6 else 0),delta=.8)
+        controller.config["cal_batch"]="A"
+        controller.last_timing={"cycle_s":.1}
+        for phase,step in enumerate(trial.CAL_STEPS):
+            s=stages[step-1]
+            controller.emit("state",state="waiting",text="test")
+            feedback={i:dict(r,position=s.goal[i],velocity=0,torque=1,error=0,drive=0,watchdog=50,
+                             current_raw=-10,device_goal=s.goal[i],velocity_trajectory=0,
+                             position_trajectory=s.goal[i]) for i,r in rows.items()}
+            for n in range(trial.CAL_FRAMES):
+                controller.last_feedback={"monotonic_s":n*.1}
+                controller.last_joints=cm.joint_diagnostics(feedback,s.goal)
+                controller.check(feedback,s.goal,trial.ZERO,s)
+            number,frames=controller.cal_window
+            self.assertEqual((number,len(frames)),(step,trial.CAL_FRAMES))
+            labels=trial.calibration_labels(phase,c["trial_z"][phase],controller.cal_refs[step],
+                                            [("剩余高度差","1")]*2)
+            sample=trial.calibration_sample("test",step,frames,labels,c)
+            json.dumps(sample,allow_nan=False)
+            self.assertEqual(len(sample["frames"][0]["encoder_deg"]),24)
+            self.assertAlmostEqual(sample["frames"][0]["current_a"][7],-.0269)
+            q=trial.KIN.angles(s.goal)[1]
+            for j,feature in enumerate(list(labels.values())[-1]["features"],1):
+                h=np.eye(4)[j]*np.degrees(1e-5)
+                derivative=(trial.KIN.fk(1,q+h)[2]-trial.KIN.fk(1,q-h)[2])/2e-5
+                self.assertAlmostEqual(feature,-.0269*derivative)
+            feedback[0]["velocity"]=2
+            controller.check(feedback,s.goal,trial.ZERO,s)
+            self.assertEqual(controller.cal_window,(step,()))
+            feedback[0]["velocity"]=0
+            controller.check(feedback,s.goal,trial.ZERO,s)
+            controller.emit("state",state="link_retry",text="test")
+            controller.check(feedback,s.goal,trial.ZERO,s)
+            self.assertEqual(controller.cal_window,(None,()))
         cm.next_push(stages[-1],stages[-2].goal,rows,1)
         self.assertIsNone(controller.io.bus)
 
@@ -1561,6 +1700,13 @@ class MeasuredOpeningTests(unittest.TestCase):
             self.assertEqual(sum(target.values())-sum(initial.values()),1061)
         with self.assertRaisesRegex(ValueError,'整圈'):
             cm.measured_opening_targets(config,{10:1375,11:3385},rows)
+        for shift in (0,-4096):
+            for residual in (-2,-init.PHASE_TOLERANCE):
+                initial={10:1374,11:3385+shift+residual}
+                self.assertEqual(cm.measured_opening_targets(config,initial,rows),{10:2594,11:3226+shift})
+        for residual in (1,-init.PHASE_TOLERANCE-1):
+            with self.assertRaisesRegex(ValueError,'整圈'):
+                cm.measured_opening_targets(config,{10:1374,11:3385+residual},rows)
 
     def test_targets_use_unchanged_absolute_encoder_coordinates(self):
         config = dict(rod_opening_measured_ticks={'10':2594,'11':3226},
