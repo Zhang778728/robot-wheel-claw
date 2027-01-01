@@ -114,6 +114,10 @@ class CartApp:
         self.entries.append(entry)
         ttk.Label(drive,text=f'初始化前填写 1～{PUSH_STEP_MM}，填 0 仅抓杆。推行速度 {PUSH_SPEED_SCALE:g} 倍，每点一次推一段。').pack(side='left')
         ttk.Label(controls,text='无接触力、倾角和打滑反馈。运行中单次丢包先保持目标，重读停稳后须人工确认。结束、Esc、关窗或严重故障会尝试卸力，须提前承托机身。',wraplength=1000).pack(anchor='w',pady=(2,10))
+        self.build_cart_buttons(controls)
+        self.build_monitor(frame, controls, 'cart_push')
+
+    def build_cart_buttons(self, controls):
         buttons = ttk.Frame(controls)
         buttons.pack(fill='x')
         self.init_button = ttk.Button(buttons, text='1 初始化并预检', command=self.initialize)
@@ -131,7 +135,6 @@ class CartApp:
         self.end_button = ttk.Button(buttons, text='结束并卸力', command=self.end, state='disabled')
         self.end_button.pack(side='left', padx=3)
         self.build_link_button(buttons)
-        self.build_monitor(frame, controls, 'cart_push')
 
     def build_link_button(self, buttons):
         self.link_token = None

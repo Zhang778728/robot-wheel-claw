@@ -775,6 +775,10 @@ def bounded_profiles(requested, rows):
 def stage_profiles(base, rotate, kind, leg, config, rows):
     source = rotate if kind == 'rod_rotate' and leg == 1 else base
     extra = pre_l1_stage_speed_scale(config)
+    if 'trial_speed' in config:
+        # 独立试验按每台设备实读上限限制 RAM 档位，静态设备限位不变。
+        source = base
+        extra = config['trial_speed']
     return bounded_profiles({i:value*extra for i,value in source.items()},rows)
 
 
@@ -1127,7 +1131,7 @@ def check_cart_limits(name, check, rows, upright):
             raise ValueError(f'{name} ID{i}目标超出设备坐标限位')
 
 
-def build_plan(c, initial, rows, model, *, speed_scale=None):
+def build_plan(c, initial, rows, model, *, speed_scale=None, upright_targets=None):
     """用实机回读限位预检全部阶段；不读取MATLAB仿真限位，不访问串口。"""
     # 这里只生成计划，不发运动指令。initial是此次初始化完成后的tick，
     # rows包含此次设备限位；返回Stage列表，执行由Controller.run负责。
@@ -1382,6 +1386,9 @@ def build_plan(c, initial, rows, model, *, speed_scale=None):
         yaw=model.phi[1]-math.degrees(heading)
         entry=np.array([yaw,-182.,22.,q[1,3]])
         final=np.array([yaw,-180.,45.,q[1,3]])
+        # 独立试验和 MuJoCo 共用显式候选，原推车入口保持原角度。
+        if upright_targets is not None:
+            entry, final = (np.array([*angles, q[1,3]]) for angles in upright_targets['L2'])
         outer=entry.copy()
         outer[0]=-10.
         candidate_routes.append(('直立',outer,model.fk(1,outer),None,model.fk(1,entry),entry,final))
@@ -1760,6 +1767,8 @@ def build_plan(c, initial, rows, model, *, speed_scale=None):
         entry=np.array([-support_q[1,0],-182.,22.,start_q[3]])
         final=entry.copy()
         final[1:3]=[-180.,46.]
+        if upright_targets is not None:
+            entry[1:3],final[1:3]=upright_targets['L1']
         options=[(2.,24.,(0,1),entry,final,model.fk(0,entry))]
     else:
         options = j3_capture_candidates(model,leg,capture,start_q,lower[leg],upper[leg],c,radius)
@@ -1769,6 +1778,7 @@ def build_plan(c, initial, rows, model, *, speed_scale=None):
     reasons = []
     nominal_capture=capture.copy()
     for _,_,branch,entry_q,final_q,above in options:
+        upright_end=final_q[1:3].copy() if upright else None
         # 靠杆XY合并进抬臂；保留旧外绕高点的Z，不再到高点后另平移/下降。
         high = above if upright else above+np.array([0.,0.,c.get('l1_extra_z_mm',0.)])
         swing=math.copysign(c['l1_capture_j3_deg'],final_q[2]-entry_q[2])
@@ -1786,7 +1796,7 @@ def build_plan(c, initial, rows, model, *, speed_scale=None):
                 final_q=entry_q.copy()
                 final_q[2]+=swing
                 if upright:
-                    final_q[1:3]=[-180.,46.]
+                    final_q[1:3]=upright_end
                 nominal_q=final_q.copy()
                 if np.any(final_q<lower[leg]) or np.any(final_q>upper[leg]):
                     raise ValueError('L1搭杆目标超过设备限位')
@@ -2521,6 +2531,15 @@ class CartController:
                         new_scale = min(1., scale+dt*JOINT_ACCEL*self.motion_speed_scale/(2*JOINT_SPEED))
                         proposed = min(stage.duration, elapsed+dt*(scale+new_scale)/2)
                         candidate = stage.sample(proposed)
+                        if 'trial_speed' in self.config:
+                            # 长读周期下缩短全机共同步长，仍须通过下方逐轴及相位检查。
+                            for _ in range(6):
+                                if (all(abs(candidate[i]-rows[i]['position']) <= FOLLOW_LEAD_TICKS for i in stage.active)
+                                        and opening_phase_error(stage,rows,candidate) <= self.opening_candidate_limit(stage,rows,targets)):
+                                    break
+                                proposed = (elapsed+proposed)/2
+                                new_scale *= .5
+                                candidate = stage.sample(proposed)
                         if (any(abs(candidate[i]-rows[i]['position']) > FOLLOW_LEAD_TICKS for i in stage.active)
                                 or opening_phase_error(stage, rows, candidate) > self.opening_candidate_limit(stage, rows, targets)):
                             scale = 0.

@@ -529,6 +529,59 @@ class CartPacketHoldTests(unittest.TestCase):
                     self.assertEqual(buttons['link']['state'], 'disabled')
 
 
+class CartTrialTests(unittest.TestCase):
+    """独立推车试验的逆解、分段补偿与限速契约。仅使用固定参数，不开串口。"""
+    def test_trial_configuration_isolated(self):
+        import cart_trial as trial
+        before=cm.push_defaults()
+        c=trial.configuration()
+        self.assertEqual(c['rod_z_compensation_mm'],0)
+        self.assertEqual(c['trial_z'],[[0.,0.]]*5)
+        self.assertEqual(c['trial_speed'],4)
+        self.assertEqual(c['push_distance_mm'],0)
+        self.assertTrue(trial.TrialController.recover_packet_loss)
+        self.assertEqual(cm.push_defaults(),before)
+        for key,value in (('z1_l2',math.nan),('z2_l2',1000)):
+            with self.assertRaises(ValueError):
+                trial.configuration(z={key:value})
+
+    def test_per_leg_corrections_and_limits(self):
+        import cart_trial as trial
+        c=trial.configuration(z=dict(z1_l2=2,z2_l2=4,z3_l1=3,z3_l2=6,
+                                     z4_l1=4,z4_l2=3,z5_l1=5,z5_l2=5),distance=100)
+        controller=trial.TrialController(c,'UNCONNECTED',1000000)
+        _,refs=init.initialization_targets()
+        rows={i:dict(zip(('min','max'),trial.CAD['position_limits_ticks'].get(str(i),[0,4095])),
+                     mode=cm.CART_OPERATING_MODES[i],offset=refs.get(i,{}).get('offset',0),
+                     velocity_limit=15) for i in cm.IDS}
+        controller.io.initial_rows=rows
+        controller.io.base_profiles={i:9 if i not in init.WHEEL_IDS else 4 for i in cm.IDS}
+        controller.io.rotate_profiles=dict(controller.io.base_profiles)
+        stages=controller.make_plan(trial.ZERO)
+        self.assertEqual(len(stages),18)
+        self.assertGreaterEqual(sum(s.duration for s in stages),sum(trial.CAD['reference_seconds'])/4-1e-6)
+        prev=trial.ZERO
+        for s in stages:
+            self.assertEqual(s.sample(0),prev)
+            self.assertEqual(s.sample(s.duration),s.goal)
+            self.assertTrue(s.gate)
+            self.assertLessEqual(max(s.geometry_config['_trial_profile_velocity'].values()),15)
+            for spline in s.curves:
+                self.assertLessEqual(pm.derivative_max(spline,1)*cm.TICK_DEG/s.duration,15*cm.VELOCITY_UNIT)
+                self.assertLessEqual(pm.derivative_max(spline,2)*cm.TICK_DEG/s.duration**2,54.)
+            feedback={i:dict(r,position=s.goal[i],velocity=0,torque=1,error=0,drive=0,watchdog=50)
+                      for i,r in rows.items()}
+            controller.check(feedback,s.goal,trial.ZERO,s)
+            self.assertTrue(controller.endpoint_ok(s,feedback))
+            prev=s.goal
+        z0=trial.ROD+trial.PARAMS[6]-trial.HEIGHT
+        for index,k,expected in ((6,1,12),(10,1,4),(13,0,3),(13,1,6),(15,0,4),(16,0,5)):
+            pose=trial.KIN.angles(stages[index].goal)[k]
+            self.assertAlmostEqual(trial.KIN.fk(k,pose)[2]-z0,expected,delta=.8)
+        cm.next_push(stages[-1],stages[-2].goal,rows,1)
+        self.assertIsNone(controller.io.bus)
+
+
 class CartOpeningPhaseTests(unittest.TestCase):
     """推车5°相位保护、闭合保护与步态4°保护独立；不访问串口。"""
     def setUp(self):
