@@ -41,6 +41,7 @@ JOINT_ACCEL = 1.0
 HALF_SPEED = 1.374
 REAR_SPEED = 2.0
 PUSH_STEP_MM = 100
+ROLLING_KINDS = ('rear_push', 'rear_roll', 'roll_index')
 PUSH_SPEED_SCALE = 3.
 CART_SPEED_SCALE = 2.0  # 仅推车；步态保留1倍，初始化使用公共独立速度。
 
@@ -224,6 +225,8 @@ def opening_pairs(stage):
     """手写同步动作只跟踪本组参与的半爪对。"""
     if stage is None:
         return ()
+    if stage.kind == 'rear_open':
+        return tuple((leg, init.WHEEL_PAIRS[leg]) for leg in ('L3', 'L4'))
     if stage.kind == 'encoder_move':
         return tuple((leg, pair) for leg, pair in init.WHEEL_PAIRS.items()
                      if any(i in stage.active for i in pair))
@@ -1166,7 +1169,7 @@ def interpolate_cart_stage(name, kind, leg, current, samples, rows, config, spee
         slopes[0] = slopes[-1] = 0.
         spline = CubicHermiteSpline(u, values[:, j], slopes)
         curves.append(spline)
-        speed = (HALF_SPEED if kind in ('open','close','rod_close','rod_rotate','encoder_move') else REAR_SPEED) if i in init.WHEEL_IDS else JOINT_SPEED
+        speed = (HALF_SPEED if kind in ('open','rear_open','close','rod_close','rod_rotate','encoder_move') else REAR_SPEED) if i in init.WHEEL_IDS else JOINT_SPEED
         duration = max(duration, derivative_max(spline, 1)*TICK_DEG/speed,
                        math.sqrt(derivative_max(spline, 2)*TICK_DEG/(JOINT_ACCEL*.5)))
     stage_scale = min(speed_scale,c['rod_capture_speed_scale']) if kind == 'rod_capture' else speed_scale
@@ -2167,7 +2170,7 @@ class PacketHold:
         if opening_pairs(stage):
             _, threshold = controller.opening_follow_thresholds(stage, rows, targets)
             ready = ready and opening_phase_error(stage, rows, targets) <= threshold
-        if stage and stage.kind == 'rear_push':
+        if stage and stage.kind in ROLLING_KINDS:
             ready = ready and controller.endpoint_ok(stage, rows)
         return self.confirm_if_stable(controller, ready, pending)
 
@@ -2339,7 +2342,7 @@ class CartController:
         全部判据由同一轮回读计算。30 mm位置容差不能覆盖抓取几何失败。
         步态任务重写此方法，仍使用自身的TCP及朝向到位要求。
         """
-        if stage.kind in ('rear_align','rear_push'):
+        if stage.kind == 'rear_align' or stage.kind in ROLLING_KINDS:
             q=self.model.angles({i:rows[i]['position'] for i in IDS})
             goal=self.model.angles(stage.goal)
             errors=[(rear_heading(self.model,k,q[k])-rear_heading(self.model,k,goal[k])+180)%360-180
@@ -2545,8 +2548,9 @@ class CartController:
                                          joint_accel_deg_s2=JOINT_ACCEL*self.motion_speed_scale**2,
                                          half_speed_deg_s=HALF_SPEED*self.motion_speed_scale,
                                          rear_speed_deg_s=REAR_SPEED*self.motion_speed_scale,
-                                         push_speed_deg_s=REAR_SPEED*min(1.,self.motion_speed_scale)*PUSH_SPEED_SCALE
-                                         if self.uses_rod_plan or self.config.get('push_distance_mm') else 0.),
+                                         push_speed_deg_s=self.config.get('roll_speed_deg_s',
+                                             REAR_SPEED*min(1.,self.motion_speed_scale)*PUSH_SPEED_SCALE
+                                             if self.uses_rod_plan or self.config.get('push_distance_mm') else 0.)),
                       position_tolerance_deg=CART_POSITION_TOLERANCE_DEG,
                       position_tolerance_ticks=CART_POSITION_TOLERANCE_TICKS,
                       follow_pause_ticks=FOLLOW_PAUSE_TICKS,
@@ -2666,7 +2670,7 @@ class CartController:
                     command = self.commands.get_nowait()
                 except queue.Empty:
                     command = None
-                if (stage is not None and stage.kind=='rear_push' and not waiting and not paused
+                if (stage is not None and stage.kind in ROLLING_KINDS and not waiting and not paused
                         and not self.endpoint_ok(stage,rows)):
                     paused=True
                     scale,settled=0.,0
@@ -2676,7 +2680,7 @@ class CartController:
                     scale, settled = 0., 0
                     self.emit('state', state='paused', stage_kind=stage.kind, text='已暂停发新目标，仍保持力矩并监测。先承托机身，确认稳定后才可恢复本段。')
                 elif command == 'resume' and paused:
-                    if stage.kind=='rear_push' and not self.endpoint_ok(stage,rows):
+                    if stage.kind in ROLLING_KINDS and not self.endpoint_ok(stage,rows):
                         self.emit('state',state='paused',stage_kind=stage.kind,text='后轮方向偏差仍超过3°，禁止恢复推车。')
                     else:
                         paused = False

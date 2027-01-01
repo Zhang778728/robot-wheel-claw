@@ -503,7 +503,7 @@ class CartPacketHoldTests(unittest.TestCase):
         self.assertIsNone(controller.io.bus)
 
     def test_link_button_excludes_motion_commands(self):
-        for window, actions in ((cp.CartApp, ('align', 'push')), (co.ObstacleApp, ('roll', 'switch'))):
+        for window, actions in ((cp.CartApp, ('align', 'push')), (co.ObstacleApp, ('posture', 'roll', 'switch'))):
             with self.subTest(window=window.__name__):
                 app = object.__new__(window)
                 app.controller = SimpleNamespace(stop=threading.Event(), commands=queue.Queue(), gait_error='')
@@ -528,6 +528,97 @@ class CartPacketHoldTests(unittest.TestCase):
                     self.assertEqual(app.controller.commands.get_nowait(), ('confirm_link', 8))
                     self.assertTrue(app.controller.commands.empty())
                     self.assertEqual(buttons['link']['state'], 'disabled')
+
+
+class ObstacleControlTests(unittest.TestCase):
+    """只核对编码器目标、设备配置及界面状态，不启动运动或串口。"""
+    def test_rear_zero_and_wrist_turns(self):
+        initial, _ = init.initialization_targets()
+        initial[21] += 4096
+        initial[15] -= 4096
+        model = cm.Kinematics()
+        poses = co.start_targets(cm.cart_defaults()['obstacle_start'], initial, model)
+        for pose in poses:
+            self.assertTrue(all(pose[i] == initial[i] for i in co.REAR_JOINTS + co.REAR_WHEELS))
+            self.assertEqual((pose[21]-initial[21],pose[15]-initial[15]),(387,-387))
+            self.assertLess(max(map(abs,co.rear_errors(model,model.angles(pose)))),cm.TICK_DEG)
+        self.assertEqual({i for i in cm.IDS if poses[2][i] != poses[1][i]}, {4,10})
+
+    def test_device_speed_and_calibration_input(self):
+        ctl = co.ObstacleController('UNCONNECTED',1000000)
+        self.assertEqual(ctl.io.initialization_speed,2*init.INITIALIZE_SPEED_DEG_S)
+        self.assertEqual(ctl.io.initialization_wheel_speed,2*init.WHEEL_SPEED_DEG_S)
+        self.assertEqual(ctl.config['push_speedup'],2)
+        self.assertIsNone(ctl.config['pad_drop_mm'])
+        self.assertIsNone(ctl.io.bus)
+        for drops in ({'L3':10}, {'L3':0,'L4':10}, {'L3':math.nan,'L4':10}):
+            with self.assertRaises(ValueError):
+                co.ObstacleController('UNCONNECTED',1000000,pad_drop_mm=drops)
+
+    def test_drive_interlocks(self):
+        app = object.__new__(co.ObstacleApp)
+        app.controller = SimpleNamespace(gait_error='missing')
+        app.switch_pending = False
+        buttons = {key:{} for key in ('posture','roll','switch','pause')}
+        for key, values in buttons.items():
+            setattr(app,key+'_button',SimpleNamespace(configure=values.update))
+        def enabled(kind,state):
+            app.stage_kind = kind
+            app.update_drive_buttons(state)
+            return {k for k,v in buttons.items() if v['state']=='normal'}
+        self.assertEqual(enabled('close','done'),{'posture'})
+        self.assertEqual(enabled('adjust_posture','done'),{'roll'})
+        app.controller.gait_error = ''
+        self.assertEqual(enabled('adjust_posture','done'),{'roll','switch'})
+        self.assertEqual(enabled('rear_roll','moving'),{'pause','switch'})
+        self.assertEqual(enabled('rear_roll','paused'),{'switch'})
+        self.assertEqual(enabled('roll_index','moving'),{'pause'})
+        self.assertEqual(enabled('rear_open','waiting'),set())
+        self.assertEqual(enabled('gait','done'),set())
+
+    def test_forward_index_and_phase(self):
+        ctl = co.ObstacleController('UNCONNECTED',1000000)
+        ctl.held, _ = init.initialization_targets()
+        ctl.signs = {23:1,22:-1,16:-1,17:1}
+        ctl.io.initial_rows = {i:dict(mode=cm.CART_OPERATING_MODES[i],min=0,max=4095,velocity_limit=20)
+                               for i in cm.IDS}
+        ctl.io.base_profiles = ctl.io.rotate_profiles = dict.fromkeys(cm.IDS,3)
+        ctl.posture = SimpleNamespace(tcp_goal=None)
+        ctl.max_roll_ticks = 12*co.TURN
+        for n, expected in ((0,0),(1,4095),(4095,1),(4096,0),(8192+869,3227)):
+            start = dict(ctl.held)
+            for i,sign in ctl.signs.items():
+                start[i] += sign*n
+            total = co.roll_ticks(start,ctl.held,ctl.signs)
+            index = ctl.rolling_stage(start,(-total)%co.TURN,'roll_index')
+            self.assertEqual(index.sample(0.),start)
+            self.assertEqual(index.sample(index.duration),index.goal)
+            self.assertEqual(co.roll_ticks(index.goal,ctl.held,ctl.signs),n+expected)
+        start[22] += 1
+        with self.assertRaises(ValueError):
+            co.roll_ticks(start,ctl.held,ctl.signs)
+        with self.assertRaises(ValueError):
+            ctl.rolling_stage(ctl.held,ctl.max_roll_ticks+1,'rear_roll')
+        self.assertEqual([leg for leg,_ in cm.opening_pairs(SimpleNamespace(kind='rear_open'))],list(co.REAR))
+
+    def test_confirmation_steps_are_distinct(self):
+        app = object.__new__(co.ObstacleApp)
+        app.paused = app.switch_pending = False
+        app.drive_controls = Mock()
+        app.state = 'waiting'
+        labels = {}
+        app.continue_button = SimpleNamespace(configure=labels.update)
+        captions = []
+        for kind in ('roll_index','rear_open','rear_prep'):
+            app.stage_kind = kind
+            app.update_actions()
+            self.assertEqual(labels['state'],'normal')
+            captions.append(labels['text'])
+        self.assertEqual(len(set(captions)),3)
+        app.state,app.paused,app.stage_kind = 'paused',True,'rear_roll'
+        app.controller = SimpleNamespace(commands=queue.Queue())
+        app.advance()
+        self.assertEqual(app.controller.commands.get_nowait(),'resume')
 
 
 class CartTrialTests(unittest.TestCase):

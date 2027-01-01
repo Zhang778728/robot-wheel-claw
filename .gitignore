@@ -26,3 +26,4 @@ venv/
 !/matlab_sim/data/cart_geometry.json
 !/matlab_sim/data/cart_mujoco.json
 !/matlab_sim/data/nut_calibration_template.json
+.workbuddy/
