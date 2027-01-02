@@ -221,6 +221,31 @@ def follow_resume_tolerance(servo_id):
     return CART_POSITION_TOLERANCE_TICKS
 
 
+@dataclass
+class LeadGuard:
+    """下一步受限持续两秒时锁住整组进度，避免在跟随阈值附近反复启停。"""
+    since: float | None = None
+    axis: int | None = None
+    resume_limit: int = 0
+
+    def observe(self, now, limits, errors, targets, candidate, goal):
+        blocked = next((i for i, limit in limits.items()
+                        if errors[i] >= limit and candidate[i] == targets[i] != goal[i]), None)
+        if blocked is None:
+            self.since = None
+        elif self.since is None:
+            self.since = now
+        elif now - self.since >= 2.:
+            self.axis = blocked
+            self.resume_limit = limits[blocked] - 3
+        return self.axis is not None
+
+    def can_resume(self, rows, targets):
+        i = self.axis
+        return i is None or (abs(rows[i]['position'] - targets[i]) <= self.resume_limit
+                             and abs(rows[i]['velocity']) <= 1)
+
+
 def opening_pairs(stage):
     """手写同步动作只跟踪本组参与的半爪对。"""
     if stage is None:
@@ -809,6 +834,11 @@ def bounded_profiles(requested, rows):
 
 def stage_profiles(base, rotate, kind, leg, config, rows):
     source = rotate if kind == 'rod_rotate' and leg == 1 else base
+    if kind == 'rear_roll' and 'rear_roll_speedup' in config:
+        source = dict(base)
+        for leg_name in ('L3', 'L4'):
+            for i in init.WHEEL_PAIRS[leg_name]:
+                source[i] *= config['rear_roll_speedup']
     extra = pre_l1_stage_speed_scale(config) * config.get('push_speedup', 1.)
     if 'trial_speed' in config:
         # 独立试验按每台设备实读上限限制 RAM 档位，静态设备限位不变。
@@ -2326,6 +2356,10 @@ class CartController:
     manual_commands = ()
     recover_packet_loss = True
 
+    def follow_pacing(self, stage, errors):
+        """返回共同时间倍率上限和指定轴更严格的下一步误差上限。"""
+        return 1., {}
+
     def make_plan(self, initial):
         """预检当前L2顶部套杆流程，返回可逐阶段执行的计划。"""
         config = dict(self.config,_base_profiles=dict(self.io.base_profiles),
@@ -2568,6 +2602,7 @@ class CartController:
             stem = self.output_dir / f'hardware_{time.time_ns()}'
             self.event_log = AsyncTextLog(stem.with_suffix('.events.log'))
             paused = False
+            lead_guard = LeadGuard()
             boost = self.config.get('push_speedup', 1.)
             stage_started = None
             motion_seconds = 0.
@@ -2723,10 +2758,16 @@ class CartController:
                     scale, settled = 0., 0
                     self.emit('state', state='paused', stage_kind=stage.kind, text='已暂停发新目标，仍保持力矩并监测。先承托机身，确认稳定后才可恢复本段。')
                 elif command == 'resume' and paused:
-                    if stage.kind in ROLLING_KINDS and not self.endpoint_ok(stage,rows):
+                    if lead_guard.axis is not None and (catch_since is not None
+                                                        or not lead_guard.can_resume(rows, targets)):
+                        self.emit('state', state='paused', stage_kind=stage.kind,
+                                  text=f'等待ID{lead_guard.axis}误差≤{lead_guard.resume_limit} tick并停稳。'
+                                       '请检查外部承托和卡阻。')
+                    elif stage.kind in ROLLING_KINDS and not self.endpoint_ok(stage,rows):
                         self.emit('state',state='paused',stage_kind=stage.kind,text='后轮方向偏差仍超过3°，禁止恢复推车。')
                     else:
                         paused = False
+                        lead_guard = LeadGuard()
                         catch_since = settling_since = None
                         scale, dt, settled = 0., 0., 0
                         self.emit('state', state='moving', stage_kind=stage.kind, text='恢复本段 · '+stage.name)
@@ -2769,13 +2810,15 @@ class CartController:
                         next_stage=upcoming
                 if next_stage is not None:
                     stage = next_stage
+                    lead_guard = LeadGuard()
                     self.io.select_stage_profiles(stage)
                     waiting, elapsed, scale, settled = False, 0., 0., 0
                     catch_since = settling_since = None
                     self.emit('state', state='moving', stage_kind=stage.kind, text=stage.name)
                     stage_started = time.monotonic()
                     dt = 0.
-                if stage is not None and not waiting and not paused and cycle_ready:
+                # 主动限步保持期间仍运行原有跟随超时保护，但不再发送运动目标。
+                if stage is not None and not waiting and (not paused or lead_guard.axis is not None) and cycle_ready:
                     errors = {i: abs(rows[i]['position']-targets[i]) for i in stage.active}
                     phase_error = opening_phase_error(stage, rows, targets)
                     phase_pause, phase_resume = self.opening_follow_thresholds(stage, rows, targets)
@@ -2809,25 +2852,29 @@ class CartController:
                         catch_settled = catch_settled+1 if ready else 0
                         if catch_settled >= FOLLOW_RESUME_SAMPLES:
                             catch_since, dt = None, 0.
-                            self.emit('notice', text='跟随误差连续三轮满足恢复条件，从零时间倍率继续；阶段终点仍单独检查',
+                            self.emit('notice', text=('跟随误差已回落，仍暂停保持，等待人工确认。' if paused else
+                                                      '跟随误差连续三轮满足恢复条件，从零时间倍率继续；阶段终点仍单独检查'),
                                       opening_phase_error_ticks=phase_error,
                                       opening_phase_resume_ticks=phase_resume)
                             self.snapshot_joints('满足中途恢复条件')
                         elif now-catch_since > 30:
                             raise RuntimeError(f'{self.task_name}阶段跟随等待超时')
-                    if catch_since is None and elapsed < stage.duration:
+                    if catch_since is None and not paused and elapsed < stage.duration:
+                        pace, lead_limits = self.follow_pacing(stage, errors)
                         # 半数加速度留给时间倍率恢复；反馈冻结不承诺连续加速度。
                         new_scale = min(1., scale+dt*JOINT_ACCEL*self.motion_speed_scale*boost/(2*JOINT_SPEED))
                         if boost > 1. and elapsed == 0.:
                             # 重定时曲线本身由零速起步。中途暂停和通信恢复仍从零倍率恢复。
                             new_scale = 1.
-                        proposed = min(stage.duration, elapsed+dt*(scale+new_scale)/2)
+                        new_scale = min(new_scale, pace)
+                        proposed = min(stage.duration, elapsed+dt*min(pace, (scale+new_scale)/2))
                         candidate = stage.sample(proposed)
-                        if boost > 1.:
+                        if boost > 1. or lead_limits:
                             # 保留整组最大可跟随步长，避免某一轴超前时全段反复停下重启。
                             phase_limit = self.opening_candidate_limit(stage,rows,targets)
                             def within_lead(point):
-                                return (all(abs(point[i]-rows[i]['position']) <= FOLLOW_LEAD_TICKS for i in stage.active)
+                                return (all(abs(point[i]-rows[i]['position']) <= lead_limits.get(i, FOLLOW_LEAD_TICKS)
+                                            for i in stage.active)
                                         and opening_phase_error(stage,rows,point) <= phase_limit)
                             if not within_lead(candidate):
                                 lo, hi = elapsed, proposed
@@ -2848,7 +2895,14 @@ class CartController:
                                 proposed = (elapsed+proposed)/2
                                 new_scale *= .5
                                 candidate = stage.sample(proposed)
-                        if (any(abs(candidate[i]-rows[i]['position']) > FOLLOW_LEAD_TICKS for i in stage.active)
+                        if lead_limits and lead_guard.observe(now, lead_limits, errors, targets, candidate, stage.goal):
+                            paused = True
+                            scale, settled = 0., 0
+                            self.emit('state', state='paused', stage_kind=stage.kind,
+                                      text=f'ID{lead_guard.axis}跟随余量不足，四腿已保持，未到终点。'
+                                           f'检查承托与卡阻，误差≤{lead_guard.resume_limit} tick并停稳后确认恢复。')
+                        if (paused or any(abs(candidate[i]-rows[i]['position']) > lead_limits.get(i, FOLLOW_LEAD_TICKS)
+                                          for i in stage.active)
                                 or opening_phase_error(stage, rows, candidate) > self.opening_candidate_limit(stage, rows, targets)):
                             scale = 0.
                         else:
