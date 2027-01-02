@@ -729,6 +729,43 @@ class CartTrialTests(unittest.TestCase):
         stage = SimpleNamespace(kind='encoder_move', leg=-1, active=(0, 4, 5, 10))
         self.assertEqual([leg for leg, _ in cm.opening_pairs(stage)], ['L1', 'L2'])
 
+    def test_l2_preclose_is_relative_to_id8_only(self):
+        # 已记录的首次下摆终点。J3从2594 tick继续，J1/J2/J4不动。
+        start = np.array([489., -2048., 546., 0.])*cm.TICK_DEG
+        for staged in (False, True):
+            c = cm.push_defaults(staged)
+            self.assertEqual(c['l2_preclose_j3_deg'], 10.)
+            target = cm.l2_preclose_target(start, c['l2_preclose_j3_deg'])
+            np.testing.assert_array_equal((target-start)/cm.TICK_DEG, [0,0,114,0])
+            self.assertEqual(2048+target[2]/cm.TICK_DEG, 2708)
+            self.assertEqual(2048+start[2]/cm.TICK_DEG, 2594)
+            np.testing.assert_array_equal(cm.l2_preclose_target(start, 0.), start)
+            for invalid in (-1., math.nan, .01):
+                with self.assertRaises(ValueError):
+                    cm.validate_config(dict(c, l2_preclose_j3_deg=invalid))
+
+    def test_l2_preclose_records_geometry_and_checks_phase(self):
+        controller = cm.CartController.__new__(cm.CartController)
+        controller.model = cm.Kinematics()
+        controller.io = SimpleNamespace(cfg=cm.settings())
+        goal = {i:2048 for i in cm.IDS}
+        goal.update({6:2537, 7:3072, 8:2708, 10:2594, 11:3226})
+        tcp = controller.model.fk(1, controller.model.angles(goal)[1])
+        cfg = dict(cm.push_defaults(), _top_initial_wheel_ticks=[1374,3385])
+        for kind in ('rod_capture', 'rod_close'):
+            stage = cm.Stage('L2', kind, 1, [], 1, goal, (), tcp_goal=tcp, geometry_config=cfg)
+            rows = {i:dict(position=v) for i,v in goal.items()}
+            with patch.object(cm, 'capture_geometry', return_value=dict(ok=False)):
+                cfg['_capture_j3_compensation_applied_deg'] = 0.
+                self.assertFalse(controller.endpoint_status(stage, rows)['ok'])
+                cfg['_capture_j3_compensation_applied_deg'] = 10.
+                status = controller.endpoint_status(stage, rows)
+                self.assertTrue(status['ok'])
+                self.assertFalse(status['grasp_geometry']['ok'])
+                self.assertFalse(status['grasp_geometry']['model_capture_gate_enforced'])
+                rows[10]['position'] += 17
+                self.assertFalse(controller.endpoint_status(stage, rows)['ok'])
+
     def test_cart_push_stops_before_l1_grasp(self):
         for staged in (False, True):
             with self.subTest(staged=staged):

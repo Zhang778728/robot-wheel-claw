@@ -49,15 +49,15 @@ class CartApp:
         ttk.Label(frame,text=heading,font=('',13)).pack(anchor='w',pady=(0,12))
         ttk.Label(frame,text='初始化时可靠支撑；当前TCP为轮爪中心。机身+X前、+Y左、+Z上。').pack(anchor='w')
         ttk.Label(frame,text='运行模式：J1～J3为Position（3）；J4和轮爪为Extended Position（4），配置后回读确认。').pack(anchor='w')
-        ttk.Label(frame,text=f'关节误差≤{CART_POSITION_TOLERANCE_DEG:g}°（{CART_POSITION_TOLERANCE_TICKS} tick）；模型TCP容差≤{CART_TCP_TOLERANCE_MM:g} mm；仍检查接入几何。').pack(anchor='w')
+        ttk.Label(frame,text=f'关节误差≤{CART_POSITION_TOLERANCE_DEG:g}°（{CART_POSITION_TOLERANCE_TICKS} tick）；模型TCP容差≤{CART_TCP_TOLERANCE_MM:g} mm。启用J3追加时，追加段与合爪的杆截面检查仅提示。').pack(anchor='w')
         ttk.Label(frame,text=f'两半爪合计相位误差≤{ROD_OPEN_PHASE_TOLERANCE_DEG:g}°；开口相对设定方向偏差≤{self.config["rod_top_direction_tolerance_deg"]:g}°。').pack(anchor='w')
         if staged:
             ttk.Label(frame,text='转腕后暂停。确认支撑后四腿协调后移抬身，保持名义接地点，不执行L1试抬。').pack(anchor='w')
         else:
-            ttk.Label(frame,text='第11段后逐组确认手写动作。提速仅用于初始化后的动作，实际耗时含跟随及停稳。前轮爪轴向半宽按24 mm预检。').pack(anchor='w')
+            ttk.Label(frame,text='支撑转移后逐组确认手写动作。提速仅用于初始化后的动作，实际耗时含跟随及停稳。前轮爪轴向半宽按24 mm预检。').pack(anchor='w')
         ttk.Label(frame,text=f'杆沿机身Y、中心Y={self.config["center_y_mm"]:g}、长{self.config["width_mm"]:g}、直径{self.config["handle_diameter_mm"]:g} mm；杆X及高度以下方输入为准。').pack(anchor='w')
         ttk.Label(frame,text='Z补偿是实验假设；新受力方向尚未标定。机身前倾时，机身−Z不等于世界竖直向下。').pack(anchor='w')
-        ttk.Label(frame,text='L2张爪、下摆、合爪后分别暂停。确认抓稳并有外部防倾支撑后再左移。ID1、ID7 的目标按本次设备回读的上下限检查。').pack(anchor='w')
+        ttk.Label(frame,text='L2张爪、每次下摆、合爪后分别暂停。确认抓稳并有外部防倾支撑后再左移。ID1、ID7 按本次设备回读的上下限检查。').pack(anchor='w')
         if self.config.get('rod_opening_mode') == 'measured_ticks':
             ticks = self.config['rod_opening_measured_ticks']
             ttk.Label(frame,text=f'实测张开姿态：ID10={ticks["10"]}、ID11={ticks["11"]} tick（按初始化圈数匹配等效目标）；下摆时保持，45°及各开60°设置不生效。').pack(anchor='w')
@@ -77,6 +77,7 @@ class CartApp:
                 ('motion_speed_scale','运动倍率 / 0.1～4'),('rod_z_compensation_mm','L2实验Z补偿 / mm（0～70）'),
                 ('rod_balance_extra_back_mm','额外后移 / mm'),('rod_balance_extra_right_mm','额外右移 / mm'),
                 ('rod_capture_speed_scale','下降倍率 / 0.1～2'),
+                ('l2_preclose_j3_deg','合爪前J3再下摆 / °（0跳过）'),
                 ('rod_opening_forward_tilt_deg','开口朝下向+X偏角 / °')]
         if self.config.get('rod_opening_mode') == 'measured_ticks':
             labels = [(key,label) for key,label in labels if key != 'rod_opening_forward_tilt_deg']

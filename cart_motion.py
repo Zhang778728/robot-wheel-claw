@@ -306,6 +306,7 @@ def push_defaults(staged=False):
     c=staged_cart_defaults() if staged else cart_defaults()
     return dict(c,upright_grasp=True,l1_grasp_enabled=False,final_front_pose_file=None,push_distance_mm=0.,
                 rod_top_grip_y_offset_mm=62.,rod_capture_j3_extra_deg=0.,
+                l2_preclose_j3_deg=10.0,  # L2 合爪前仅 J3（ID8）再向下转的度数，填 0 跳过
                 l1_capture_j3_deg=24.,pre_l1_speed_scale=1.)
 
 
@@ -375,6 +376,11 @@ def validate_config(c):
         raise ValueError('J3实机追加补偿角须在0～20°范围内')
     if extra and c.get('rod_capture_mode') != 'j3_dominant':
         raise ValueError('J3追加补偿仅用于j3_dominant模式')
+    drop = c.get('l2_preclose_j3_deg', 0.)
+    if isinstance(drop, bool) or not isinstance(drop, (int, float)) or not math.isfinite(drop) or not 0 <= drop < 360:
+        raise ValueError('L2合爪前J3下摆角须为非负有限值，且小于一圈')
+    if drop and not round(drop/TICK_DEG):
+        raise ValueError('L2合爪前J3下摆不足半个编码器刻度，填0可跳过')
     if c.get('rod_opening_mode','model') not in ('model','measured_ticks'):
         raise ValueError('轮爪张开模式须为model或measured_ticks')
     if c.get('rod_opening_mode') == 'measured_ticks':
@@ -831,6 +837,24 @@ def right_grasp_config(c, initial, held):
     return result
 
 
+def upright_l2_targets(model, grip_y, wrist):
+    """沿用原45°抓点的J1方位，第一段下摆仍止于48°。"""
+    radial=model.a1+model.length*math.sin(math.radians(45.))
+    ratio=(grip_y-model.hips[1,1])/math.hypot(radial,model.b)
+    if abs(ratio)>1.:
+        raise ValueError('直立搭杆时L2横向抓点不可达')
+    heading=math.asin(ratio)+math.atan2(model.b,radial)
+    yaw=model.phi[1]-math.degrees(heading)
+    return np.array([yaw,-182.,22.,wrist]), np.array([yaw,-180.,48.,wrist])
+
+
+def l2_preclose_target(start, degrees):
+    """从上一段量化机械角出发，只有L2 J3沿下摆正方向增加。"""
+    target = start.copy()
+    target[2] += round(degrees/TICK_DEG)*TICK_DEG
+    return target
+
+
 def compensated_capture_target(entry, final, extra):
     """只给J3追加沿原下摆方向的补偿，不修改原数组或J1/J2/J4。"""
     target = np.array(final,dtype=float,copy=True)
@@ -1248,6 +1272,7 @@ def build_plan(c, initial, rows, model, *, speed_scale=None, upright_targets=Non
     validate_config(c)
     staged = c.get('staged_support', False)
     upright = c.get('upright_grasp', False)
+    drop = c.get('l2_preclose_j3_deg', 0.) if upright and upright_targets is None and not c['l1_grasp_enabled'] else 0.
     final_front=recorded_front_targets(c,initial,rows)
     if speed_scale is None:
         speed_scale = c['motion_speed_scale']
@@ -1508,16 +1533,7 @@ def build_plan(c, initial, rows, model, *, speed_scale=None, upright_targets=Non
     # D仍高于杆轴，因为杆应位于轮爪下半部，不需要轮心与杆轴重合。
     candidate_routes = []
     if upright:
-        # 保留原45°姿态算出的J1方位和张爪点，仅将L2下摆终点的J3再转3°。
-        # 轮心沿圆弧下降，实际终点Y会略偏离原抓点，仍按新终点检查杆截面。
-        radial=model.a1+model.length*math.sin(math.radians(45.))
-        ratio=(rod[1]-model.hips[1,1])/math.hypot(radial,model.b)
-        if abs(ratio)>1.:
-            raise ValueError('直立搭杆时L2横向抓点不可达')
-        heading=math.asin(ratio)+math.atan2(model.b,radial)
-        yaw=model.phi[1]-math.degrees(heading)
-        entry=np.array([yaw,-182.,22.,q[1,3]])
-        final=np.array([yaw,-180.,48.,q[1,3]])
+        entry, final = upright_l2_targets(model, rod[1], q[1,3])
         # 独立试验和 MuJoCo 仍使用各自提供的显式候选。
         if upright_targets is not None:
             entry, final = (np.array([*angles, q[1,3]]) for angles in upright_targets['L2'])
@@ -1645,7 +1661,7 @@ def build_plan(c, initial, rows, model, *, speed_scale=None, upright_targets=Non
                             if measured_targets is not None else
                             f'开口已从朝下向+X侧偏转{c["rod_opening_forward_tilt_deg"]:g}°。确认实物开口和杆的相对位置、无干涉，再下降。')
             if upright and upright_targets is None:
-                opening_gate = (f'L2接杆计划 J3机械角{final_q[2]:g}°，轮心机身系'
+                opening_gate = (f'L2下摆计划 J3机械角{final_q[2]:g}°，轮心机身系'
                                 f'X={capture[0]:.1f}、Z={capture[2]:.1f} mm。'+opening_gate)
             append(opening_name,'rod_rotate',leg,samples,gate=opening_gate,tcp=above)
             if measured_targets is None:
@@ -1654,9 +1670,31 @@ def build_plan(c, initial, rows, model, *, speed_scale=None, upright_targets=Non
                             if entry_q is not None else f'L2下降{above[2]-capture[2]:g} mm套杆，X同步偏移{capture[0]-above[0]:+g} mm')
             cartesian(capture_name,'rod_capture',leg,
                       above,capture,descent,
-                      (f'J3已追加实机补偿{c["_capture_j3_compensation_applied_deg"]:g}°，仅表示运动目标到位；确认实际杆已进入爪内且支撑稳定，再合爪。'
+                      (f'L2首次下摆到位。确认前下方净空、杆位和支撑后，仅J3再下摆{drop:g}°，轮爪保持张开。' if drop else
+                       f'J3已追加实机补偿{c["_capture_j3_compensation_applied_deg"]:g}°，仅表示运动目标到位；确认实际杆已进入爪内且支撑稳定，再合爪。'
                        if c.get('_capture_j3_compensation_applied_deg',0.) else
                        '下降目标到位。J4保持初始化；确认杆已进入爪内且支撑稳定，再合爪。'))
+            if drop:
+                first = model.angles(current)[leg]
+                last = l2_preclose_target(first, drop)
+                if np.any(last < lower[leg]) or np.any(last > upper[leg]):
+                    raise ValueError(f'L2合爪前J3再下摆{drop:g}°超出设备限位')
+                path = first + smooth_fraction(np.linspace(0., 1., 81))[:, None]*(last-first)
+                if np.any(np.diff([model.fk(leg, pose)[2] for pose in path]) > 1e-6):
+                    raise ValueError('L2合爪前J3追加段未持续向下')
+                capture = model.fk(leg, last)
+                # 原下摆已独立预检。仅追加段和合爪沿用实机补偿判据，杆截面结果用于提示和记录。
+                geometry = capture_geometry(model, leg, last, c, radius)
+                if not geometry['ok']:
+                    stages[-1].gate += (f' 注意：追加终点不满足模型套杆条件，轮心相对补偿杆轴高度'
+                                        f'{geometry["height_above_handle_mm"]:+.1f} mm。')
+                c.update(_capture_start_q=first.tolist(), _capture_nominal_q=last.tolist(),
+                         _capture_end_q=last.tolist(), _capture_j3_compensation_applied_deg=drop)
+                cartesian(f'L2合爪前仅J3（ID8）再下摆{drop:g}°', 'rod_capture', leg,
+                          model.fk(leg, first), capture, path,
+                          'L2追加下摆到位。确认杆已进入爪内、支撑稳定，再合爪。')
+                if stages[-1].active != (ids[2],):
+                    raise ValueError('L2合爪前追加段只能移动J3，请核对实测张爪模式')
             start = dict(current)
             samples = []
             # 合爪只消除开度；append仍保留朝下并向+X偏转的整体转角，不转回初始化开口。
@@ -1851,7 +1889,7 @@ def build_plan(c, initial, rows, model, *, speed_scale=None, upright_targets=Non
 
     # cart_push.py 的接续点。current 是重心转移末端的 24 轴量化目标。
     if not c['l1_grasp_enabled']:
-        # 普通模式第11段之后，每个 (舵机ID, 起点编码器角度, 终点编码器角度) 是一个单轴动作。
+        # 普通模式支撑转移之后，每个 (舵机ID, 起点编码器角度, 终点编码器角度) 是一个单轴动作。
         # 把多个动作放在同一对 [ ] 中即为一步同步动作。组与组之间分别确认。
         # 单位为度，绝对读数，保留圈数。起点填 None 自动接上一目标，填数字则校验是否一致。
         # ID 顺序为 J1/J2/J3/J4/左半爪/右半爪：
@@ -1864,11 +1902,14 @@ def build_plan(c, initial, rows, model, *, speed_scale=None, upright_targets=Non
             [(1,130.00,211.00),(2,236.43,263.321)],
             [(1,211.00,290.00),(2,263.321,206.00)],
             (0, 165.00,125.79),
-            # [(0, 113.82, 115.00), (1, None, 131.00), (2, None, 237.00)],  # 第12段，三个舵机同步
-            # (0, 115.00, 113.82),  # 第13段，只动 ID0
-            # [(1, None, 129.81), (2, None, 235.55)],  # 第14段，ID1 和 ID2 同步
+            # L1 张爪。ID4、ID5 从初始化闭合正位同步转到开口姿态。
+            [(4, 132.63, 239.77), (5, 87.19, 73.30)],
+            # L1 入杆。ID0 保持 125.79°，两半爪保持张开。
+            [(1, 290.00, 270.00), (2, 206.00, 225.97)],
+            # L1 闭爪。确认杆已入爪、L2 仍抓稳后再执行。
+            [(4, 239.77, 193.18), (5, 73.30, 26.72)],
         ]
-        # 以上仅示范写法。取消行首注释才会加入计划，分段模式不执行这张表。
+        # 带行首注释的示例不执行，分段模式不执行这张表。
         if staged:
             return stages
         for step in encoder_steps:
@@ -1877,6 +1918,8 @@ def build_plan(c, initial, rows, model, *, speed_scale=None, upright_targets=Non
                              for i, target in targets.items())
             name = f'第{len(stages)+1}段 编码器{"同步" if len(targets)>1 else ""} {moves}'
             stages[-1].gate = f'下一步为{name}。核对抓持、支撑、转动方向和净空后再确认。'
+            if set(targets) == {4, 5} and targets[4]+targets[5] < current[4]+current[5]:
+                stages[-1].gate = f'下一步为{name}。确认杆已进入L1轮爪、L2仍抓稳且支撑可靠，再合爪。'
             # 共用同一进度和同一段时长，最慢轴决定整组用时。仅 append 一次。
             samples = []
             for u in smooth_fraction(np.linspace(0., 1., 81)):
@@ -2870,11 +2913,14 @@ class CartController:
                             elif stage.gate or index == len(stages)-1:
                                 waiting = True
                                 gate=stage.gate
+                                geometry = endpoint.get('grasp_geometry', {})
+                                if geometry.get('model_capture_gate_enforced') is False and not geometry.get('ok'):
+                                    gate = '模型套杆条件未满足，请现场核实。' + gate
                                 if stage.kind in ('support_transfer','trial_lift'):
                                     lift=self.lift_readback(stage,rows)
                                     gate=f'L1相对后轮模型高度差{lift["actual_mm"]:.2f} mm，未测离地。'+gate
                                 self.emit('state', state=getattr(self,'terminal_state','done') if index == len(stages)-1 else 'waiting',
-                                          stage_kind=stage.kind, stage_leg=stage.leg,
+                                          stage_kind=stage.kind, stage_leg=stage.leg, grasp_geometry=geometry,
                                           text=gate if index < len(stages)-1 else
                                           self.done_text)
                             else:
