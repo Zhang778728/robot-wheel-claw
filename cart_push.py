@@ -191,14 +191,17 @@ class CartApp:
         self.joint_status.set(f'最近回读时间 {timestamp:.2f}s（单调时钟）；误差=目标−实测；向下滚动查看后腿，超过{CART_POSITION_TOLERANCE_TICKS} tick标红')
 
 
+    def make_controller(self):
+        c = dict(self.config)
+        c.update({key: float(var.get()) for key, var in self.values.items()})
+        c['auto_l2_sequence'] = True
+        # 参数基本合法性在连接设备前检查，完整IK在初始化后用设备限位预检。
+        validate_config(c)
+        return CartController(c, self.port, self.baud)
+
     def initialize(self):
         try:
-            c = dict(self.config)
-            c.update({key: float(var.get()) for key, var in self.values.items()})
-            c['auto_l2_sequence'] = True
-            # 参数基本合法性在连接设备前检查，完整IK在初始化后用设备限位预检。
-            validate_config(c)
-            self.controller = CartController(c, self.port, self.baud)
+            self.controller = self.make_controller()
         except Exception as exc:
             messagebox.showerror('参数错误', str(exc))
             return
