@@ -41,7 +41,7 @@ JOINT_ACCEL = 1.0
 HALF_SPEED = 1.374
 REAR_SPEED = 2.0
 PUSH_STEP_MM = 100
-ROLLING_KINDS = ('rear_push', 'rear_roll', 'roll_index')
+ROLLING_KINDS = ('rear_push', 'rear_roll', 'roll_index', 'path_drive')
 PUSH_SPEED_SCALE = 3.
 CART_SPEED_SCALE = 2.0  # 仅推车；步态保留1倍，初始化使用公共独立速度。
 

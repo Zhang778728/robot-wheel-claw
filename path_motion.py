@@ -220,15 +220,15 @@ class Plan:
                             ground_z_mm=json.loads((ROOT / 'matlab_sim/data/four_leg_mdh.json').read_text(encoding='utf-8-sig'))['planar_motion']['ground_z_mm'], position_kind='command estimate')
 
 
-def make_plan(raw, start, cfg=None, smoothing_mm=DEFAULT_SMOOTHING_MM):
+def make_plan(raw, start, cfg=None, smoothing_mm=DEFAULT_SMOOTHING_MM, *, smoothing_limit=20):
     """去重、平滑、按弧长重采样；按局部曲率限速，前后扫描限制加减速。
 
     平滑后仍保留起终点。尖点/回折导致导数接近0时拒绝，不猜测切线。
     为暂停变速预留一半加速度预算。所有输出角度保持连续，不取模。
     """
     cfg = cfg or settings()
-    if not math.isfinite(smoothing_mm) or not 0 <= smoothing_mm <= 20:
-        raise ValueError('平滑尺度需为0～20 mm')
+    if not math.isfinite(smoothing_mm) or not 0 <= smoothing_mm <= smoothing_limit:
+        raise ValueError(f'平滑尺度需为0～{smoothing_limit:g} mm')
     p = np.asarray(raw, dtype=float)
     start = np.asarray(start, dtype=float)
     if p.ndim != 2 or p.shape[1] != 2 or not 3 <= len(p) <= 20000 or not np.isfinite(p).all():
@@ -313,6 +313,72 @@ def make_plan(raw, start, cfg=None, smoothing_mm=DEFAULT_SMOOTHING_MM):
     return Plan(p, xy, times, distance, angles, curve, travel, angle, length, float(times[-1]),
                 np.rad2deg(derivative_max(travel, 1)/cfg.radius),
                 np.rad2deg(derivative_max(angle, 1)))
+
+
+@dataclass
+class TurningPlan:
+    """后轮中点的局部路线。第 0、1 列分别对应 L3、L4，角度在机身系展开。"""
+    points: np.ndarray
+    yaw: np.ndarray
+    arc: np.ndarray
+    times: np.ndarray
+    axes: tuple
+    initial_angle: float
+    peak_speed: float
+    peak_steer: float
+
+    def offset_path(self, offset):
+        x, y = offset
+        c, s = np.cos(self.yaw), np.sin(self.yaw)
+        return self.points + np.column_stack((c*x-s*y, s*x+c*y))
+
+
+def turning_wheels(curvature, centers):
+    """单位中点弧长下，刚体上每个轮心的速度分量是 (1-κy, κx)。"""
+    centers = np.asarray(centers, dtype=float)
+    k = np.asarray(curvature, dtype=float)[:, None]
+    if centers.shape != (2, 2) or not np.isfinite(centers).all() or not np.isfinite(k).all():
+        raise ValueError('后轮中心或曲率无效')
+    x, y = (centers-centers.mean(axis=0)).T
+    forward, lateral = 1-k*y, k*x
+    if np.any(forward <= 0):
+        raise ValueError('弯道太急，内轮需停止或反转。请加大转弯半径或增大平滑尺度。')
+    return np.hypot(forward, lateral), np.arctan2(lateral, forward)
+
+
+def make_turning_plan(raw, cfg, rear_xy, smoothing_mm):
+    """复用画笔的平滑和限速。整体旋转使首切线对准当前车头，不原地扭转小车。"""
+    plan = make_plan(raw, np.zeros(2), cfg, smoothing_mm, smoothing_limit=200)
+    h0 = float(plan.heading[0])
+    c, s = math.cos(h0), math.sin(h0)
+    points = plan.points @ np.array([[c, -s], [s, c]])
+    arc = plan.distance
+    vel, acc = plan.curve(arc, 1), plan.curve(arc, 2)
+    curvature = (vel[:,0]*acc[:,1]-vel[:,1]*acc[:,0])/np.sum(vel**2, axis=1)
+    curvature[[0,-1]] = 0.  # 自然样条的首尾曲率为零，J4回到直行分支。
+    ratio, direction = turning_wheels(curvature, rear_xy)
+    increments = .5*(ratio[1:]+ratio[:-1])*np.diff(arc)[:,None]
+    wheel_deg = np.rad2deg(np.vstack((np.zeros(2),np.cumsum(increments, axis=0)))/cfg.radius)
+    steer_deg = steering_increment(direction, cfg)
+    # 两轮行程和两个腕角使用同一时钟。单调插值防止倒滚，端点速度为零。
+    axes, peaks, factor = [], [], 1.
+    for j, values in enumerate(np.column_stack((wheel_deg,steer_deg)).T):
+        t = plan.time
+        slopes = PchipInterpolator(t, values)(t, 1)
+        slopes[[0,-1]] = 0.
+        curve = CubicHermiteSpline(t, values, slopes)
+        peak = derivative_max(curve, 1)
+        speed, accel = ((cfg.wheel_speed,cfg.wheel_accel) if j < 2 else
+                        (cfg.steer_speed,cfg.steer_accel))
+        factor = max(factor, peak/speed, math.sqrt(2*derivative_max(curve,2)/accel))
+        axes.append((values, slopes))
+        peaks.append(peak)
+    times = plan.time*factor
+    if not np.isfinite(times).all() or times[-1] > 7200:
+        raise ValueError('后轮差速及转腕限速后超出两小时，请简化并平滑曲线')
+    curves = tuple(CubicHermiteSpline(times, values, slopes/factor) for values,slopes in axes)
+    return TurningPlan(points,plan.heading-h0,arc,times,curves,math.degrees(h0),
+                       max(peaks[:2])/factor,max(peaks[2:])/factor)
 
 
 def j4_direction_swap(angle_deg, cfg):

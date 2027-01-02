@@ -532,6 +532,54 @@ class CartPacketHoldTests(unittest.TestCase):
 
 class ObstacleControlTests(unittest.TestCase):
     """只核对编码器目标、设备配置及界面状态，不启动运动或串口。"""
+    def test_turning_inner_outer_and_staggered_wheels(self):
+        ratio, steer = pm.turning_wheels([0.,.001,-.001], [[0,-200],[0,200]])
+        np.testing.assert_allclose(ratio, [[1,1],[1.2,.8],[.8,1.2]])
+        np.testing.assert_allclose(steer, 0.)
+        ratio, steer = pm.turning_wheels([.001], [[8,-200],[-8,200]])
+        np.testing.assert_allclose(ratio*np.cos(steer), [[1.2,.8]])
+        np.testing.assert_allclose(ratio*np.sin(steer), [[.008,-.008]])
+        with self.assertRaises(ValueError):
+            pm.turning_wheels([.005], [[0,-200],[0,200]])
+
+    def test_turn_preserves_grip_and_pair_phase(self):
+        origin, _ = init.initialization_targets()
+        signs = {23:1,22:-1,16:-1,17:1}
+        axes = tuple(lambda t, n=n: n*cm.TICK_DEG for n in (125,75,-2,3))
+        stage = co.PathStage('turn','path_drive',-1,axes,1.,{},co.REAR_WHEELS+co.REAR_WRISTS,
+                             geometry_config=dict(origin=origin,signs=signs))
+        point = stage.sample(1.)
+        self.assertTrue(all(point[i] == origin[i] for i in co.FRONT_IDS+co.REAR_JOINTS))
+        self.assertEqual([point[i]-origin[i] for i in co.REAR_WRISTS],[-2,3])
+        for leg in co.REAR:
+            self.assertEqual(sum(point[i]-origin[i] for i in init.WHEEL_PAIRS[leg]),0)
+        point.update({i:origin[i] for i in co.REAR_WRISTS})
+        self.assertEqual(co.rear_travel(point,origin,signs),(125,75))
+        with self.assertRaises(ValueError):
+            co.roll_ticks(point,origin,signs)
+
+    def test_path_window_session_binding(self):
+        ctl = SimpleNamespace(stop=threading.Event(),thread=SimpleNamespace(is_alive=lambda:True),
+                              last_feedback={'targets':{21:2400}})
+        app = object.__new__(co.ObstacleApp)
+        app.switch_pending = False
+        app.controller = ctl
+        app.state = app.drive_state = 'done'
+        app.stage_kind = 'adjust_posture'
+        win = object.__new__(co.CartPathWindow)
+        win.owner,win.session = app,ctl
+        win.stage = SimpleNamespace(geometry_config=dict(origin={21:2400}))
+        self.assertTrue(win.current())
+        app.stage_kind = 'rear_roll'
+        app.state = app.drive_state = 'moving'
+        self.assertFalse(win.current())
+        app.state = app.drive_state = 'paused'
+        self.assertTrue(win.current())
+        ctl.last_feedback['targets'][21] += 1
+        self.assertFalse(win.current())
+        ctl.stop.set()
+        self.assertFalse(app.path_ready())
+
     def test_rear_zero_and_wrist_turns(self):
         initial, _ = init.initialization_targets()
         initial[21] += 4096
@@ -570,6 +618,8 @@ class ObstacleControlTests(unittest.TestCase):
         self.assertEqual(enabled('adjust_posture','done'),{'roll'})
         app.controller.gait_error = ''
         self.assertEqual(enabled('adjust_posture','done'),{'roll','switch'})
+        self.assertEqual(enabled('path_drive','moving'),{'pause'})
+        self.assertEqual(enabled('path_drive','done'),{'roll','switch'})
         self.assertEqual(enabled('rear_roll','moving'),{'pause','switch'})
         self.assertEqual(enabled('rear_roll','paused'),{'switch'})
         self.assertEqual(enabled('roll_index','moving'),{'pause'})

@@ -2,6 +2,8 @@
 import argparse
 from dataclasses import replace
 import math
+import queue
+import threading
 import tkinter as tk
 from tkinter import messagebox, ttk
 
@@ -11,6 +13,8 @@ import cart_motion as cart
 from cart_push import CartApp
 import gait_motion as gait
 import initialize_robot as init
+import path_motion as path
+from path_canvas import DrawingSurface
 
 
 FRONT = ('L1', 'L2')
@@ -18,6 +22,7 @@ REAR = ('L3', 'L4')
 FRONT_IDS = tuple(i for leg in FRONT for i in (*init.LEGS[leg], *init.WHEEL_PAIRS[leg]))
 REAR_WHEELS = tuple(i for leg in REAR for i in init.WHEEL_PAIRS[leg])
 REAR_JOINTS = tuple(i for leg in REAR for i in init.LEGS[leg][:3])
+REAR_WRISTS = tuple(init.LEGS[leg][3] for leg in REAR)
 SPEEDUP = 2.
 OUTPUT = cart.ROOT / 'matlab_sim/output/cart_obstacle'
 TRANSFER_Z_TOLERANCE_MM = 1.5
@@ -83,13 +88,38 @@ def rear_errors(model, q):
     return [(cart.rear_heading(model, k, q[k]) + 90.) % 180. - 90. for k in (2, 3)]
 
 
+def rear_travel(targets, origin, signs):
+    """弯道允许内外轮行程不同，每只轮爪仍须保持闭合相位和连续圈数。"""
+    if any(targets[i] != origin[i] for i in cart.IDS if i not in REAR_WHEELS):
+        raise ValueError('支撑姿态或后轮转向未回到直行目标')
+    progress = []
+    for leg in REAR:
+        a, b = [(targets[i]-origin[i])*signs[i] for i in init.WHEEL_PAIRS[leg]]
+        if a != b or a < 0:
+            raise ValueError(f'{leg}闭合相位或累计行程异常')
+        progress.append(int(a))
+    return tuple(progress)
+
+
 def roll_ticks(targets, origin, signs):
-    """以初始化正位为零，四个电机必须表示同一个前进量，保留累计整圈。"""
-    progress = {(targets[i]-origin[i])*signs[i] for i in REAR_WHEELS}
-    if len(progress) != 1 or min(progress) < 0 or any(
-            targets[i] != origin[i] for i in cart.IDS if i not in REAR_WHEELS):
-        raise ValueError('后轮累计行程、闭合相位或支撑目标不一致，不能继续滚动')
-    return int(progress.pop())
+    """仅在两侧相位相同时，才能等距离向前滚到开口同时朝下。"""
+    a, b = rear_travel(targets, origin, signs)
+    if (a-b) % TURN:
+        raise ValueError('转弯后两轮相位不同，等距前进不能同时对正，已禁止切换爪式')
+    return max(a,b)
+
+
+class PathStage(cart.Stage):
+    def sample(self, elapsed):
+        t = min(self.duration, max(0., elapsed))
+        cfg = self.geometry_config
+        targets = dict(cfg['origin'])
+        for k, leg in enumerate(REAR):
+            ticks = round(float(self.curves[k](t))/cart.TICK_DEG)
+            for i in init.WHEEL_PAIRS[leg]:
+                targets[i] += cfg['signs'][i]*ticks
+            targets[REAR_WRISTS[k]] += round(float(self.curves[k+2](t))/cart.TICK_DEG)
+        return targets
 
 
 class RollStage(cart.Stage):
@@ -114,7 +144,7 @@ class RollStage(cart.Stage):
 class ObstacleController(cart.CartController):
     uses_rod_plan = False
     plan_method = 'lower_claw_posture_rear_drive'
-    manual_commands = ('adjust_posture', 'roll', 'switch_gait', 'stride')
+    manual_commands = ('adjust_posture', 'roll', 'switch_gait', 'stride', 'drive_path')
     planning_text = '正在预检搭杆、调姿、后轮滚动和已启用的后爪步态。'
     output_dir = OUTPUT
     opening_limits_by_leg = dict(L1=120., L2=120., L3=110., L4=110.)
@@ -137,6 +167,7 @@ class ObstacleController(cart.CartController):
         self.io.initialization_speed_limit = self.io.initialization_speed
         self.config['roll_speed_deg_s'] = cart.REAR_SPEED*self.motion_speed_scale*SPEEDUP
         self.gait_error = ''
+        self.pending_path = None
 
     def make_plan(self, initial):
         aligned, opened, held = start_targets(self.config, initial, self.model)
@@ -205,7 +236,7 @@ class ObstacleController(cart.CartController):
         return stages
 
     def rolling_stage(self, start, ticks, kind):
-        used = roll_ticks(start, self.held, self.signs)
+        used = max(rear_travel(start, self.held, self.signs))
         if not 0 <= ticks <= self.max_roll_ticks-used:
             raise ValueError('前进量超出后轮剩余多圈范围')
         goal = dict(start)
@@ -230,6 +261,44 @@ class ObstacleController(cart.CartController):
         if stage.sample(0.) != start or stage.sample(duration) != goal:
             raise ValueError('后轮滚动起止目标不连续')
         return stage
+
+    def plan_path(self, raw, smoothing, start):
+        """由画板后台线程预检。只使用本会话初始化回读和已经停住的目标快照。"""
+        used = rear_travel(start, self.held, self.signs)
+        rows = self.io.initial_rows
+        profiles = cart.stage_profiles(self.io.base_profiles, self.io.rotate_profiles,
+                                       'path_drive', -1, self.config, rows)
+        scale = self.motion_speed_scale*SPEEDUP
+        def speed(ids, requested):
+            return min(requested,min(profiles[i] for i in ids)*cart.VELOCITY_UNIT/1.05)
+        cfg = replace(self.io.cfg,
+                      wheel_speed=speed(REAR_WHEELS,self.config['roll_speed_deg_s']),
+                      steer_speed=speed(REAR_WRISTS,cart.JOINT_SPEED*scale),
+                      wheel_accel=min(self.io.cfg.wheel_accel,cart.JOINT_ACCEL*scale**2),
+                      steer_accel=min(self.io.cfg.steer_accel,cart.JOINT_ACCEL*scale**2))
+        centers = self.posture.tcp_goal[2:,:2]
+        plan = path.make_turning_plan(raw,cfg,centers,smoothing)
+        metadata = dict(origin=dict(start), signs=dict(self.signs), push_speedup=SPEEDUP)
+        stage = PathStage(f'推车轨迹 {plan.arc[-1]:.1f} mm，航向变化 {math.degrees(plan.yaw[-1]):+.1f}°',
+                          'path_drive', -1, plan.axes, float(plan.times[-1]), {},
+                          REAR_WHEELS+REAR_WRISTS, tcp_goal=self.posture.tcp_goal,
+                          geometry_config=metadata)
+        stage.goal = stage.sample(stage.duration)
+        if stage.sample(0.) != start:
+            raise ValueError('轨迹起点与保持目标不一致')
+        # 四条曲线在各节点之间均单调，检查所有节点的范围即可覆盖中间目标。
+        for k, leg in enumerate(REAR):
+            last = round(float(plan.axes[k](stage.duration))/cart.TICK_DEG)
+            if used[k]+last > self.max_roll_ticks:
+                raise ValueError(f'{leg}本次多圈余量不足，请缩短路线')
+            i = REAR_WRISTS[k]
+            lo, hi = init.initialization_bounds(i,rows[i])
+            wrist = start[i]+np.rint(plan.axes[k+2](plan.times)/cart.TICK_DEG)
+            if not np.all((wrist>=lo) & (wrist<=hi)):
+                raise ValueError(f'{leg}转向目标超出本次设备限位')
+        cart.check_cart_limits(stage.name,stage.goal,rows,upright=True)
+        rear_travel(stage.goal,self.held,self.signs)
+        return plan, stage
 
     def check_fixed_front(self, stage):
         if any(i in stage.active or stage.goal[i] != self.held[i] or
@@ -381,12 +450,27 @@ class ObstacleController(cart.CartController):
         if command == 'stride' and stage.kind == 'gait' and not stage.gate and not paused:
             offsets = {i: targets[i] - self.repeat_gait[-1].goal[i] for i in REAR_WHEELS}
             return self.shifted_gait(self.repeat_gait, offsets)
-        if not ((stage.kind == 'adjust_posture' and not paused)
+        if not ((stage.kind in ('adjust_posture','path_drive') and not paused)
                 or (stage.kind == 'rear_roll' and paused)):
             raise ValueError('请先完成手动调姿或暂停连续滚动')
-        if command == 'roll' and stage.kind == 'adjust_posture':
+        if command == 'drive_path':
+            new = self.pending_path
+            self.pending_path = None
+            if new is None or new.sample(0.) != targets:
+                raise ValueError('轨迹预览起点已变化，请重新预览')
+            a, b = rear_travel(new.goal,self.held,self.signs)
+            self.done_text = '轨迹完成，已保持。核对实际朝向、夹持和净空后可再画线或直行。'
+            if (a-b)%TURN:
+                self.done_text += ' 两后轮相位不同，无法等距对正切换爪式。'
+            return [new]
+        if command == 'roll' and not paused:
             self.done_text = '已到本次多圈滚动边界，保持当前目标。请承托机身后结束本次运行。'
-            return [self.roll_template]
+            if targets == self.held:
+                return [self.roll_template]
+            remaining = self.max_roll_ticks-max(rear_travel(targets,self.held,self.signs))
+            if remaining <= 0:
+                raise ValueError('后轮本次多圈滚动余量已用尽')
+            return [self.rolling_stage(targets,remaining,'rear_roll')]
         if command == 'switch_gait':
             batch = self.switch_gait(targets)
             self.done_text = 'L3、L4已交替蹬地一周期，保持落脚姿态。确认稳定后可再蹬一周期。'
@@ -458,6 +542,13 @@ class ObstacleController(cart.CartController):
         return super().opening_candidate_limit(stage, rows, targets)
 
     def endpoint_ok(self, stage, rows):
+        if stage.kind == 'path_drive':
+            # 入弯时与当前已下发轮向比，不能误用整段终点的直行方向。
+            actual = self.model.angles({i:rows[i]['position'] for i in cart.IDS})
+            desired = self.model.angles(self.last_feedback['targets'])
+            return all(abs((cart.rear_heading(self.model,k,actual[k])-
+                            cart.rear_heading(self.model,k,desired[k])+180)%360-180) <= 3.
+                       for k in (2,3))
         if stage.kind in cart.ROLLING_KINDS:
             # 推行中和暂停恢复时只核对轮向，不能拿尚未到达的滚动终点要求停稳。
             return super().endpoint_status(stage, rows)['heading_ok']
@@ -520,17 +611,226 @@ class ObstacleController(cart.CartController):
         return dict(text='、'.join(details)+'。保持当前目标，检查稳定后再确认。', endpoint=status)
 
 
+class CartPathWindow(DrawingSurface):
+    """复用画笔，只向现有推车会话提交预检过的一段，不另开串口或初始化。"""
+    marker_label = '后轮中点指令'
+
+    def __init__(self, owner):
+        self.owner = owner
+        self.root = root = tk.Toplevel(owner.root)
+        root.title('推车轨迹 · 四万向轮 · 随曲线转向')
+        root.geometry('1080x740')
+        self.state = 'ready'
+        self.session = self.stage = self.offset = None
+        self.result = queue.Queue()
+        bar = ttk.Frame(root, padding=8)
+        bar.pack(fill='x')
+        self.buttons = {}
+        for key, label, callback in (
+                ('preview','平滑预览',self.preview), ('execute','执行推车轨迹',self.execute),
+                ('pause','暂停并保持',self.pause), ('clear','清除重画',self.clear),
+                ('reset','图纸100%',self.reset_zoom), ('end','结束并卸力',owner.end)):
+            self.buttons[key] = ttk.Button(bar,text=label,command=callback)
+            self.buttons[key].pack(side='left',padx=3)
+        ttk.Label(bar,text='平滑尺度 / mm').pack(side='left',padx=6)
+        self.smoothing = tk.StringVar(value='80')
+        self.smooth_box = ttk.Spinbox(bar,from_=0,to=200,increment=10,width=6,
+                                     textvariable=self.smoothing,command=self.refresh_smoothing)
+        self.smooth_box.pack(side='left')
+        self.smooth_box.bind('<Return>',lambda _: self.refresh_smoothing())
+        self.smoothing.trace_add('write',self.invalidate)
+        for text in (
+                '从橙点沿 +X 起笔，左键画线、右键平移、滚轮缩放。每条路线以当前后轮中点为原点，首切线自动对齐车头。',
+                '灰线为手绘，蓝线为后轮中点计划，紫线为双前爪轮心中点估计，绿色为已发指令。无定位反馈，请为车体转弯留足空间。'):
+            ttk.Label(root,text=text,padding=(10,3),wraplength=1020).pack(anchor='w')
+        self.status = tk.StringVar(value='可先画线。实机调姿完成或直行暂停后，请重新预览并核对蓝线，再执行。')
+        self.details = tk.StringVar()
+        for txt in (self.status,self.details):
+            ttk.Label(root,textvariable=txt,padding=(10,4),wraplength=1020).pack(anchor='w')
+        self.canvas = tk.Canvas(root,background='#f7f9fc',highlightthickness=0)
+        self.canvas.pack(fill='both',expand=True,padx=10,pady=8)
+        self.setup_drawing(root)
+        root.protocol('WM_DELETE_WINDOW',self.hide)
+        root.bind('<Escape>',lambda _: owner.end())
+        self.update_buttons()
+        root.after(100,self.poll)
+
+    def invalidate(self, *_):
+        if self.state == 'ready':
+            self.stage = self.plan = None
+            self.details.set('')
+            self.update_buttons()
+            self.draw()
+
+    def clear(self):
+        if self.state == 'ready':
+            self.position = np.zeros(2)
+            self.stage = self.session = None
+            self.details.set('')
+            self.status.set('请从橙点沿当前车头方向重新画线。')
+            super().clear()
+
+    def pen_down(self, event):
+        if self.state == 'ready' and self.trace:
+            self.status.set('上段已完成，点击“清除重画”以当前车头建立新图纸。')
+            return
+        super().pen_down(event)
+        if self.drawing:
+            self.stage = None
+            self.details.set('')
+            self.draw()
+
+    def draw(self):
+        super().draw()
+        if self.plan is None:
+            return
+        self.polyline(self.plan.offset_path(self.offset),fill='#9856b3',width=2)
+        idx = max(0,len(self.trace)-1)
+        angle = self.plan.yaw[idx]
+        p = self.to_screen(self.position)[0]
+        end = p+32*np.array([math.cos(angle),-math.sin(angle)])
+        self.canvas.create_line(*p,*end,arrow='last',width=3,fill='#d97706')
+
+    def current(self):
+        return (self.stage is not None and self.session is self.owner.controller
+                and self.owner.path_ready() and
+                self.session.last_feedback['targets'] == self.stage.geometry_config['origin'])
+
+    def update_buttons(self):
+        free = self.state == 'ready' and not self.drawing
+        active = (self.state == 'driving' and self.owner.state in ('moving','paused')
+                  and self.owner.drive_state == self.owner.state)
+        enabled = dict(preview=free and len(self.raw)>=3 and not self.trace,
+                       execute=free and self.current(),clear=free,reset=True,
+                       pause=active,end=self.owner.controller is not None)
+        for key,b in self.buttons.items():
+            b.configure(state='normal' if enabled[key] else 'disabled')
+        self.buttons['pause'].configure(text='确认恢复' if self.owner.state=='paused' else '暂停并保持')
+        self.smooth_box.configure(state='normal' if free and not self.trace else 'disabled')
+
+    def preview(self):
+        if self.state != 'ready' or self.trace or self.drawing:
+            return
+        try:
+            smoothing = float(self.smoothing.get())
+        except ValueError:
+            self.status.set('请输入 0～200 mm 的平滑尺度。')
+            return
+        self.stage = self.plan = None
+        self.state = 'planning'
+        self.status.set('正在核对曲率、内外轮行程和转腕限速…')
+        self.update_buttons()
+        raw = np.asarray(self.raw).copy()
+        ctl = self.owner.controller if self.owner.path_ready() else None
+        start = dict(ctl.last_feedback['targets']) if ctl else None
+
+        def work():
+            try:
+                if ctl:
+                    plan, stage = ctl.plan_path(raw,smoothing,start)
+                    points = ctl.posture.tcp_goal
+                else:
+                    # 预览只做几何计算，不能用于直接发送。执行前必须按本次回读重算。
+                    model = cart.Kinematics()
+                    initial, _ = init.initialization_targets()
+                    held = start_targets(cart.cart_defaults()['obstacle_start'],initial,model)[2]
+                    held.update({i:round(deg/cart.TICK_DEG) for i,deg in POSTURE_DEG.items()})
+                    points = np.array([model.fk(k,q) for k,q in enumerate(model.angles(held))])
+                    cfg = replace(path.settings(),wheel_speed=cart.REAR_SPEED*cart.CART_SPEED_SCALE*SPEEDUP,
+                                  steer_speed=cart.JOINT_SPEED*cart.CART_SPEED_SCALE*SPEEDUP)
+                    plan = path.make_turning_plan(raw,cfg,points[2:,:2],smoothing)
+                    stage = None
+                offset = points[:2,:2].mean(axis=0)-points[2:,:2].mean(axis=0)
+                self.result.put((ctl,plan,stage,offset))
+            except Exception as exc:
+                self.result.put(exc)
+        threading.Thread(target=work,name='cart-path-preview',daemon=True).start()
+
+    def execute(self):
+        if self.state != 'ready' or not self.current():
+            self.status.set('会话或起点已变化，请在调姿完成或直行暂停后重新预览。')
+            return
+        self.state = 'queued'
+        self.session.pending_path = self.stage
+        self.status.set('轨迹已提交，正在复核实机停稳和夹持姿态。')
+        self.owner.drive_command('drive_path')
+        self.update_buttons()
+
+    def pause(self):
+        if (self.state == 'driving' and self.owner.state in ('moving','paused')
+                and self.owner.drive_state == self.owner.state):
+            self.owner.drive_command('pause' if self.owner.state=='moving' else 'resume')
+            self.update_buttons()
+
+    def hide(self):
+        if self.state == 'queued' or (self.state == 'driving' and self.owner.state == 'moving'):
+            self.owner.drive_command('pause')
+        self.root.withdraw()
+
+    def observe(self, event):
+        if self.state not in ('queued','driving'):
+            return
+        state = event['state']
+        self.status.set(event.get('text',''))
+        if state.startswith('link_'):
+            self.status.set('通信恢复期间保持目标，请在主窗口核对并确认。')
+        elif event.get('stage_kind') != 'path_drive' or self.session.pending_path is not None:
+            self.session.pending_path = None
+            self.state = 'ready'
+        elif state == 'done' and self.state == 'driving':
+            self.show_progress(1.)
+            self.state, self.stage = 'ready', None
+        elif state in ('moving','paused'):
+            self.state = 'driving'
+        else:
+            self.state = 'ready'
+        self.update_buttons()
+
+    def show_progress(self, fraction):
+        n = np.searchsorted(self.plan.times, self.plan.times[-1]*fraction,side='right')
+        self.trace = self.plan.points[:max(1,n)].tolist()
+        self.position = self.plan.points[max(0,n-1)]
+        self.draw()
+
+    def poll(self):
+        if self.state == 'planning' and not self.result.empty():
+            result = self.result.get_nowait()
+            self.state = 'ready'
+            if isinstance(result,Exception):
+                self.status.set(str(result))
+                self.details.set('')
+            else:
+                self.session,self.plan,self.stage,self.offset = result
+                p = self.plan
+                self.status.set(('实机预检通过。确认抓持、支撑及转弯空间后可执行。' if self.current() else
+                                 '仅几何预览。调姿完成或直行暂停后请重新预览。')+
+                                f' 图纸旋转 {-p.initial_angle:+.1f}° 对齐车头。')
+                self.details.set(f'中点路线 {p.arc[-1]:.1f} mm，航向变化 {math.degrees(p.yaw[-1]):+.1f}°，'
+                                 f'计划 {p.times[-1]:.1f} s，轮速峰值 {p.peak_speed:.2f}°/s，'
+                                 f'J4 峰值 {p.peak_steer:.2f}°/s。')
+            self.draw()
+        if self.state in ('queued','driving') and (self.owner.controller is not self.session
+                or self.session.stop.is_set() or not self.session.thread.is_alive()):
+            self.state,self.stage = 'ready',None
+            self.status.set('会话已停止，请在主窗口核对卸力与故障信息。')
+        if self.root.state() != 'withdrawn':
+            self.update_buttons()
+        self.root.after(150,self.poll)
+
+
 class ObstacleApp(CartApp):
     def __init__(self, root, port, baud):
         self.root, self.port, self.baud = root, port, baud
         self.controller, self.closing, self.error = None, False, ''
         self.stage_kind, self.stage_leg, self.state = None, None, 'idle'
         self.paused = self.switch_pending = False
+        self.path_window = None
+        self.drive_state = 'idle'
         root.title('轮爪机器人 · 实验三 · 搭杆、轮式与爪式推车【实机】')
         root.geometry('1120x900')
         frame = ttk.Frame(root, padding=16)
         frame.pack(fill='both', expand=True)
-        ttk.Label(frame, text='抬臂张爪 → 人工搭杆 → 合爪保持 → 手动调姿 → 轮式滚动或爪式蹬地',
+        ttk.Label(frame, text='抬臂张爪 → 人工搭杆 → 合爪保持 → 手动调姿 → 直线、手绘轨迹或爪式蹬地',
                   font=('', 13)).pack(anchor='w', pady=(0, 10))
         for text in (
             '合爪仅 ID4、ID10 各收约93.2°，ID5、ID11 保持张开目标。请先空载核对上下方向和行程。',
@@ -552,10 +852,11 @@ class ObstacleApp(CartApp):
         ttk.Label(pads, text='填实测正值，两项留空只滚动。').pack(side='left', padx=10)
         drive = ttk.Frame(frame)
         drive.pack(fill='x', pady=(10, 0))
-        self.roll_button = ttk.Button(drive, text='持续向前滚动', command=lambda: self.drive_command('roll'),
+        self.roll_button = ttk.Button(drive, text='直线持续滚动', command=lambda: self.drive_command('roll'),
                                       state='disabled')
         self.switch_button = ttk.Button(drive, text='准备切换爪式', command=self.switch, state='disabled')
         self.roll_button.pack(side='left', padx=3)
+        ttk.Button(drive,text='轨迹画板',command=self.open_path).pack(side='left',padx=3)
         self.switch_button.pack(side='left', padx=3)
         self.travel = tk.StringVar(value='累计前进指令 0 mm')
         ttk.Label(drive, textvariable=self.travel).pack(side='left', padx=12)
@@ -597,30 +898,63 @@ class ObstacleApp(CartApp):
         self.joint_status.set('初始化中，表内旧读数不代表当前状态')
         self.controller.start()
 
+    def open_path(self):
+        if self.path_window is None:
+            self.path_window = CartPathWindow(self)
+        self.path_window.root.deiconify()
+        self.path_window.root.lift()
+
+    def path_ready(self):
+        ctl = self.controller
+        return (ctl is not None and not self.switch_pending and self.drive_state == self.state
+                and ((self.state == 'done' and self.stage_kind in ('adjust_posture','path_drive'))
+                     or (self.state == 'paused' and self.stage_kind == 'rear_roll'))
+                and not ctl.stop.is_set() and ctl.thread.is_alive() and ctl.last_feedback is not None)
+
+    def state_controls(self, event):
+        super().state_controls(event)
+        if getattr(self,'path_window',None) is not None:
+            self.path_window.observe(event)
+
+    def drive_command(self, command):
+        self.continue_button.configure(state='disabled')
+        super().drive_command(command)
+
     def roll_progress(self):
         ctl = self.controller
-        ticks = roll_ticks(ctl.last_feedback['targets'], ctl.held, ctl.signs)
+        a,b = rear_travel(ctl.last_feedback['targets'],ctl.held,ctl.signs)
         mm = math.tau*ctl.io.cfg.radius/TURN
-        return ticks*mm, ((-ticks) % TURN)*mm
+        return .5*(a+b)*mm, ((-a)%TURN)*mm if (a-b)%TURN == 0 else None
 
     def update_joints(self, joints, timestamp):
         super().update_joints(joints, timestamp)
+        if joints and self.stage_kind == 'path_drive' and self.path_window is not None:
+            if self.path_window.state == 'driving':
+                self.path_window.show_progress(float(self.progress['value'])/100.)
+            self.travel.set('推车转向中，轨迹画板显示指令进度' if self.state == 'moving' else self.status.get()[:40])
         if joints and self.stage_kind in ('rear_roll','roll_index'):
             try:
                 distance, remaining = self.roll_progress()
             except ValueError:
                 return  # 界面消费上一段回读时，控制线程可能已开始开爪。
-            self.travel.set(f'累计前进指令 {distance:.1f} mm，向前对正还需 {remaining:.1f} mm（未测实际位移）')
+            info = '两轮相位不同，禁止同步对正' if remaining is None else f'向前对正还需 {remaining:.1f} mm'
+            self.travel.set(f'平均轮程指令 {distance:.1f} mm，{info}（未测实际位移）')
 
     def update_drive_buttons(self, state):
+        self.drive_state = state
         rolling = self.stage_kind == 'rear_roll' and state in ('moving', 'paused')
-        ready = state == 'done' and self.stage_kind == 'adjust_posture'
+        ready = state == 'done' and self.stage_kind in ('adjust_posture','path_drive')
         self.posture_button.configure(state='normal' if state == 'done' and self.stage_kind == 'close' else 'disabled')
         can_switch = (ready or rolling) and not self.controller.gait_error
+        if can_switch and getattr(self.controller,'last_feedback',None):
+            try:
+                can_switch = self.roll_progress()[1] is not None
+            except ValueError:
+                can_switch = False
         self.roll_button.configure(state='normal' if ready and not self.switch_pending else 'disabled')
         self.switch_button.configure(text='取消切换' if self.switch_pending else '准备切换爪式',
                                      state='normal' if can_switch else 'disabled')
-        self.pause_button.configure(text='暂停滚动并保持' if self.stage_kind in ('rear_roll','roll_index') else '暂停并保持',
+        self.pause_button.configure(text='暂停滚动并保持' if self.stage_kind in cart.ROLLING_KINDS else '暂停并保持',
                                     state='normal' if state == 'moving' else 'disabled')
 
     def switch(self):
@@ -653,8 +987,12 @@ class ObstacleApp(CartApp):
             except ValueError as exc:
                 self.status.set(str(exc))
             else:
-                self.status.set(f'保持中。仅向前滚动约 {remaining:.1f} mm 对正，确认前方净空及支撑可靠。到位后单独确认开爪。')
-                label = '确认向前对正' if remaining else '已在正位，核对停稳'
+                if remaining is None:
+                    self.switch_pending = False
+                    self.status.set('两轮相位不同，不能等距对正。')
+                else:
+                    self.status.set(f'保持中。仅向前滚动约 {remaining:.1f} mm 对正，确认前方净空及支撑可靠。到位后单独确认开爪。')
+                    label = '确认向前对正' if remaining else '已在正位，核对停稳'
         elif self.paused:
             label = '继续向前滚动' if self.stage_kind == 'rear_roll' else '确认稳定，恢复本段'
         elif self.state == 'waiting':

@@ -19,23 +19,11 @@ from initialize_robot import DEFAULT_PORT, LEGS, WHEEL_PAIRS, POSITION_TOLERANCE
 DRAWING_TO_REAL = 10.0  # 图纸毫米 -> 实机毫米；内部规划始终使用实机毫米。
 
 
-class PathCanvas:
-    def __init__(self, root, hardware=True, port=DEFAULT_PORT, baud=1000000, legs=None, speed_limit=None):
-        if not hardware:
-            raise ValueError('画轨迹入口仅用于实机，不提供离线仿真模式')
-        root._path_app = self
-        self.root, self.hardware, self.port, self.baud = root, hardware, port, baud
-        self.cfg = settings(legs)
-        if speed_limit is not None:
-            if not math.isfinite(speed_limit) or speed_limit < VELOCITY_UNIT:
-                raise ValueError("速度上限无效")
-            ceiling = math.floor(speed_limit/VELOCITY_UNIT)*VELOCITY_UNIT
-            self.cfg = replace(self.cfg, steer_speed=min(self.cfg.steer_speed, ceiling),
-                               wheel_speed=min(self.cfg.wheel_speed, ceiling))
-        self.legs = {leg: LEGS[leg] for leg in self.cfg.legs}
-        self.servo_count = len(self.legs)*6
-        self.controller = None
-        self.state = 'disconnected'
+class DrawingSurface:
+    """只处理画布和鼠标交互。预览、提交和实机连接由所属任务管理。"""
+    marker_label = '基座实机'
+
+    def setup_drawing(self, root):
         self.position = np.zeros(2)
         self.center = np.zeros(2)
         self.base_scale = root.winfo_fpixels('1m') / DRAWING_TO_REAL
@@ -43,54 +31,7 @@ class PathCanvas:
         self.raw, self.trace = [], []
         self.plan = None
         self.drawing = False
-        self.closing = False
         self.pan_origin = None
-        self.error_text = ''
-        root.title('轮爪机器人 · XY画笔轨迹【实机：'+','.join(self.legs)+'】')
-        root.geometry('1180x850')
-        root.minsize(850, 600)
-        bar = ttk.Frame(root, padding=8)
-        bar.pack(fill='x')
-        self.buttons = {}
-        for name, label, command in [
-            ('init', '1 初始化', self.initialize), ('preview', '2 平滑预览', self.preview),
-            ('execute', '3 执行轨迹', self.execute), ('pause', '暂停 / 继续', self.pause),
-            ('clear', '清除轨迹', self.clear), ('end', '结束并卸力', self.end)]:
-            b = ttk.Button(bar, text=label, command=command)
-            b.pack(side='left', padx=4)
-            self.buttons[name] = b
-        ttk.Label(bar, text='平滑尺度 mm').pack(side='left', padx=(12, 3))
-        self.smoothing = tk.StringVar(value=f'{DEFAULT_SMOOTHING_MM:g}')
-        self.smooth_box = ttk.Spinbox(bar, from_=0, to=20, increment=1, width=5,
-                                     textvariable=self.smoothing, command=self.refresh_smoothing)
-        self.smooth_box.pack(side='left')
-        self.smooth_box.bind('<Return>', lambda _: self.refresh_smoothing())
-        self.smooth_box.bind('<FocusOut>', lambda _: self.refresh_smoothing())
-        ttk.Button(bar, text='图纸100%', command=self.reset_zoom).pack(side='left', padx=4)
-        mode = ('实机：'+','.join(self.legs)+'，共'+str(self.servo_count)+'个舵机，全部模式4。'
-                + ('双腿诊断须始终可靠支撑；其余腿不操作、不监测，原有力矩状态不变。'
-                   if self.servo_count < 24 else '初始化时设置并回读，可靠支撑，到位后放到地面再执行。'))
-        ttk.Label(root, text=mode, padding=(12, 4), foreground='#a44b00').pack(anchor='w')
-        ttk.Label(root, text=f'初始化到位：≤{POSITION_TOLERANCE*360/4096:.2f}°并停稳；'
-                            f'完成后轨迹关节容差：{PATH_POSITION_TOLERANCE_DEG:g}°；轮爪闭合相位单独检查。',
-                  padding=(12, 4)).pack(anchor='w')
-        ttk.Label(root, text='轮心 Z 按共享MDH零位计算  |  沿TCP +X滚动；零位+Y向下、+Z沿轮轴  |  机身朝向固定；左键画线、右键拖动、滚轮缩放',
-                  padding=(12, 4)).pack(anchor='w')
-        self.canvas = tk.Canvas(root, background='#f7f9fc', highlightthickness=0)
-        self.canvas.pack(fill='both', expand=True, padx=10, pady=8)
-        self.status = tk.StringVar(value='点击初始化后，从机器人圆点画出运动路径。')
-        self.details = tk.StringVar(value=f'轮半径{self.cfg.radius:g} mm；轮爪目标≤{self.cfg.wheel_speed:g}°/s；'
-                                          f'J4≤{self.cfg.steer_speed:g}°/s、加速度≤{self.cfg.steer_accel:g}°/s²。')
-        ttk.Label(root, textvariable=self.status, padding=(12, 5), wraplength=1100).pack(anchor='w')
-        ttk.Label(root, textvariable=self.details, padding=(12, 5), wraplength=1100).pack(anchor='w')
-        self.torque_status = tk.StringVar(value='所选舵机力矩：尚未连接读取')
-        ttk.Label(root, textvariable=self.torque_status, padding=(12, 5), wraplength=1100).pack(anchor='w')
-        self.voltage_status = tk.StringVar(value='所选舵机电压：尚未读取')
-        ttk.Label(root, textvariable=self.voltage_status, padding=(12, 5)).pack(anchor='w')
-        self.direction_status = tk.StringVar(value='预计滚动方向（编码器换算）：尚未读取')
-        ttk.Label(root, textvariable=self.direction_status, padding=(12, 5), wraplength=1100).pack(anchor='w')
-        ttk.Label(root, text='灰：手绘线   蓝：将执行的平滑线   绿：已发送轨迹   橙点：机身原点XY指令估计（非定位实测）',
-                  padding=(12, 5)).pack(anchor='w')
         self.canvas.bind('<Configure>', lambda _: self.draw())
         self.canvas.bind('<ButtonPress-1>', self.pen_down)
         self.canvas.bind('<B1-Motion>', self.pen_move)
@@ -98,10 +39,6 @@ class PathCanvas:
         self.canvas.bind('<ButtonPress-3>', self.pan_down)
         self.canvas.bind('<B3-Motion>', self.pan_move)
         self.canvas.bind('<MouseWheel>', self.zoom)
-        root.protocol('WM_DELETE_WINDOW', self.close)
-        root.bind('<Escape>', lambda _: self.end())
-        self.update_buttons()
-        root.after(50, self.poll)
 
     def to_screen(self, points):
         p = np.atleast_2d(points)
@@ -151,7 +88,7 @@ class PathCanvas:
         self.polyline(self.trace, fill='#16a34a', width=3)
         px, py = self.to_screen(self.position)[0]
         c.create_oval(px-7, py-7, px+7, py+7, fill='#f59e0b', outline='#7c2d12', width=2)
-        c.create_text(px+12, py-12, anchor='sw', text=f'基座实机 ({self.position[0]:.1f}, {self.position[1]:.1f}) mm', fill='#7c2d12')
+        c.create_text(px+12, py-12, anchor='sw', text=f'{self.marker_label} ({self.position[0]:.1f}, {self.position[1]:.1f}) mm', fill='#7c2d12')
 
     def pen_down(self, event):
         if self.state != 'ready':
@@ -201,6 +138,87 @@ class PathCanvas:
             self.scale = self.base_scale
             self.draw()
 
+    def refresh_smoothing(self):
+        if self.state == 'ready' and not self.drawing and len(self.raw) >= 3:
+            self.preview()
+
+    def clear(self):
+        if self.state == 'ready':
+            self.raw, self.plan, self.trace = [], None, []
+            self.draw()
+            self.update_buttons()
+
+
+class PathCanvas(DrawingSurface):
+    def __init__(self, root, hardware=True, port=DEFAULT_PORT, baud=1000000, legs=None, speed_limit=None):
+        if not hardware:
+            raise ValueError('画轨迹入口仅用于实机，不提供离线仿真模式')
+        root._path_app = self
+        self.root, self.hardware, self.port, self.baud = root, hardware, port, baud
+        self.cfg = settings(legs)
+        if speed_limit is not None:
+            if not math.isfinite(speed_limit) or speed_limit < VELOCITY_UNIT:
+                raise ValueError("速度上限无效")
+            ceiling = math.floor(speed_limit/VELOCITY_UNIT)*VELOCITY_UNIT
+            self.cfg = replace(self.cfg, steer_speed=min(self.cfg.steer_speed, ceiling),
+                               wheel_speed=min(self.cfg.wheel_speed, ceiling))
+        self.legs = {leg: LEGS[leg] for leg in self.cfg.legs}
+        self.servo_count = len(self.legs)*6
+        self.controller = None
+        self.state = 'disconnected'
+        self.closing = False
+        self.error_text = ''
+        root.title('轮爪机器人 · XY画笔轨迹【实机：'+','.join(self.legs)+'】')
+        root.geometry('1180x850')
+        root.minsize(850, 600)
+        bar = ttk.Frame(root, padding=8)
+        bar.pack(fill='x')
+        self.buttons = {}
+        for name, label, command in [
+            ('init', '1 初始化', self.initialize), ('preview', '2 平滑预览', self.preview),
+            ('execute', '3 执行轨迹', self.execute), ('pause', '暂停 / 继续', self.pause),
+            ('clear', '清除轨迹', self.clear), ('end', '结束并卸力', self.end)]:
+            b = ttk.Button(bar, text=label, command=command)
+            b.pack(side='left', padx=4)
+            self.buttons[name] = b
+        ttk.Label(bar, text='平滑尺度 mm').pack(side='left', padx=(12, 3))
+        self.smoothing = tk.StringVar(value=f'{DEFAULT_SMOOTHING_MM:g}')
+        self.smooth_box = ttk.Spinbox(bar, from_=0, to=20, increment=1, width=5,
+                                     textvariable=self.smoothing, command=self.refresh_smoothing)
+        self.smooth_box.pack(side='left')
+        self.smooth_box.bind('<Return>', lambda _: self.refresh_smoothing())
+        self.smooth_box.bind('<FocusOut>', lambda _: self.refresh_smoothing())
+        ttk.Button(bar, text='图纸100%', command=self.reset_zoom).pack(side='left', padx=4)
+        mode = ('实机：'+','.join(self.legs)+'，共'+str(self.servo_count)+'个舵机，全部模式4。'
+                + ('双腿诊断须始终可靠支撑；其余腿不操作、不监测，原有力矩状态不变。'
+                   if self.servo_count < 24 else '初始化时设置并回读，可靠支撑，到位后放到地面再执行。'))
+        ttk.Label(root, text=mode, padding=(12, 4), foreground='#a44b00').pack(anchor='w')
+        ttk.Label(root, text=f'初始化到位：≤{POSITION_TOLERANCE*360/4096:.2f}°并停稳；'
+                            f'完成后轨迹关节容差：{PATH_POSITION_TOLERANCE_DEG:g}°；轮爪闭合相位单独检查。',
+                  padding=(12, 4)).pack(anchor='w')
+        ttk.Label(root, text='轮心 Z 按共享MDH零位计算  |  沿TCP +X滚动；零位+Y向下、+Z沿轮轴  |  机身朝向固定；左键画线、右键拖动、滚轮缩放',
+                  padding=(12, 4)).pack(anchor='w')
+        self.canvas = tk.Canvas(root, background='#f7f9fc', highlightthickness=0)
+        self.canvas.pack(fill='both', expand=True, padx=10, pady=8)
+        self.status = tk.StringVar(value='点击初始化后，从机器人圆点画出运动路径。')
+        self.details = tk.StringVar(value=f'轮半径{self.cfg.radius:g} mm；轮爪目标≤{self.cfg.wheel_speed:g}°/s；'
+                                          f'J4≤{self.cfg.steer_speed:g}°/s、加速度≤{self.cfg.steer_accel:g}°/s²。')
+        ttk.Label(root, textvariable=self.status, padding=(12, 5), wraplength=1100).pack(anchor='w')
+        ttk.Label(root, textvariable=self.details, padding=(12, 5), wraplength=1100).pack(anchor='w')
+        self.torque_status = tk.StringVar(value='所选舵机力矩：尚未连接读取')
+        ttk.Label(root, textvariable=self.torque_status, padding=(12, 5), wraplength=1100).pack(anchor='w')
+        self.voltage_status = tk.StringVar(value='所选舵机电压：尚未读取')
+        ttk.Label(root, textvariable=self.voltage_status, padding=(12, 5)).pack(anchor='w')
+        self.direction_status = tk.StringVar(value='预计滚动方向（编码器换算）：尚未读取')
+        ttk.Label(root, textvariable=self.direction_status, padding=(12, 5), wraplength=1100).pack(anchor='w')
+        ttk.Label(root, text='灰：手绘线   蓝：将执行的平滑线   绿：已发送轨迹   橙点：机身原点XY指令估计（非定位实测）',
+                  padding=(12, 5)).pack(anchor='w')
+        self.setup_drawing(root)
+        root.protocol('WM_DELETE_WINDOW', self.close)
+        root.bind('<Escape>', lambda _: self.end())
+        self.update_buttons()
+        root.after(50, self.poll)
+
     def initialize(self):
         if self.controller is not None:
             return
@@ -208,10 +226,6 @@ class PathCanvas:
         self.state = 'initializing'
         self.controller.start()
         self.update_buttons()
-
-    def refresh_smoothing(self):
-        if self.state == 'ready' and not self.drawing and len(self.raw) >= 3:
-            self.preview()
 
     def preview(self):
         if self.state != 'ready':
@@ -248,12 +262,6 @@ class PathCanvas:
             else:
                 self.controller.pause.set()
                 self.status.set('正在减速暂停；到停后保持全部力矩。紧急结束请按Esc或结束按钮。')
-
-    def clear(self):
-        if self.state == 'ready':
-            self.raw, self.plan, self.trace = [], None, []
-            self.draw()
-            self.update_buttons()
 
     def end(self):
         if self.controller is not None:
