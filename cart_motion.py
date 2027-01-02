@@ -1542,6 +1542,9 @@ def build_plan(c, initial, rows, model, *, speed_scale=None, upright_targets=Non
     if shift_only:
         # 手写动作以平移末端的24轴目标起步，地面高度换算到下蹲后的机身系。
         c = dict(c, ground_z_mm=c['ground_z_mm']-displacement[2])
+        # 允许任务按平移后的实际规划终点生成绝对角度表，仍逐组预检。
+        if callable(after_shift_steps):
+            after_shift_steps = after_shift_steps(dict(current), rolling)
         append_encoder_steps(after_shift_steps)
         return stages
 
