@@ -800,25 +800,35 @@ def rod_lift_joint_pose(start, end, progress, j1_finish_fraction=1.):
     return np.asarray(start)+(np.asarray(end)-np.asarray(start))*blend
 
 
+def l2_claw_turn_offsets(initial, reference=None):
+    """把 L2 标定圈上的姿态平移到本次闭合正位所在圈，返回两轴各自的整圈 tick 偏移。"""
+    pair = init.WHEEL_PAIRS['L2']
+    calibrated, _ = init.initialization_targets()
+    if reference is None:
+        reference = calibrated
+    offsets = {}
+    for i in pair:
+        shift = initial[i] - reference[i]
+        offsets[i] = round(shift / 4096) * 4096
+        residual = shift - offsets[i]
+        # wheel_stages 将左侧对正，右侧可能保留闭合附近的负相位误差。
+        if residual and (i != pair[1] or not -init.PHASE_TOLERANCE <= residual < 0
+                         or any(reference[j] != calibrated[j] for j in pair)):
+            raise ValueError(f'ID{i}初始化闭合基准与实测记录相差整圈外 {residual:+d} tick，请核对标定')
+    return offsets
+
+
 def measured_opening_targets(c, initial, rows):
     """实测姿态映射到本次初始化整圈分支；不改变物理方向或开合相位。"""
     targets = {i:c['rod_opening_measured_ticks'][str(i)] for i in (10,11)}
+    reference = c.get('rod_opening_reference_closed_ticks')
+    if reference is not None:
+        offsets = l2_claw_turn_offsets(initial, {i: reference[str(i)] for i in targets})
     for i in targets:
         if rows[i].get('offset') != c['rod_opening_measured_offsets'][str(i)]:
             raise ValueError(f'ID{i} Homing Offset与实测张开记录不一致，拒绝套用编码器目标')
-        reference = c.get('rod_opening_reference_closed_ticks')
         if reference is not None:
-            shift = initial[i]-reference[str(i)]
-            turn = round(shift/4096)*4096
-            residual = shift-turn
-            # wheel_stages 将左侧对正到整圈，右侧保留闭合附近的负相位误差。
-            # 仅对同一标定的右半爪接受该误差。实测张开位置只平移整圈。
-            if residual:
-                _, refs = init.initialization_targets()
-                if (i != 11 or not -init.PHASE_TOLERANCE <= residual < 0
-                        or any(reference[str(j)] != refs[j]['closed_ticks'] for j in (10,11))):
-                    raise ValueError(f'ID{i}初始化闭合基准与实测记录相差整圈外 {residual:+d} tick，请核对标定')
-            targets[i] += turn
+            targets[i] += offsets[i]
         low,high = init.initialization_bounds(i,rows[i])
         if not low <= targets[i] <= high:
             raise ValueError(f'ID{i}实测张开目标超出设备坐标限位')
@@ -1308,6 +1318,7 @@ def build_plan(c, initial, rows, model, *, speed_scale=None, upright_targets=Non
     # 这里只生成计划，不发运动指令。initial是此次初始化完成后的tick，
     # rows包含此次设备限位；返回Stage列表，执行由Controller.run负责。
     shift_only = after_shift_steps is not None
+    log_ground_only = shift_only and c.get('encoder_ground_log_only') is True
     if shift_only:
         validate_ranges(c, BODY_RANGES)
     else:
@@ -1381,7 +1392,7 @@ def build_plan(c, initial, rows, model, *, speed_scale=None, upright_targets=Non
                 actual = model.angles(check)
                 for k in moving_legs:
                     ground_gap = model.fk(k, actual[k])[2]-radius-c['ground_z_mm']
-                    if ground_gap < -1.:
+                    if ground_gap < -1. and not log_ground_only:
                         raise ValueError(f'{name} 进度{at/duration:.1%}，L{k+1} 轮爪最低点低于名义地面'
                                          f'{-ground_gap:.2f} mm，请调整过渡动作')
                     if shift_only:
@@ -2230,7 +2241,10 @@ def encoder_step_targets(step, current, initial):
             opening = sum(targets.get(i, current[i])-initial[i] for i in (left, right))
             limit = CART_OPENING_LIMITS_DEG[leg]
             if not 0 <= opening*TICK_DEG <= limit:
-                raise ValueError(f'{leg} 两半爪合计开度超出 0～{limit:g}°')
+                angles = '、'.join(f'ID{i} 闭合基准 {initial[i]*TICK_DEG:.2f}° → 目标 '
+                                   f'{targets.get(i, current[i])*TICK_DEG:.2f}°' for i in (left, right))
+                raise ValueError(f'{leg} 两半爪合计开度 {opening*TICK_DEG:.2f}° 超出 0～{limit:g}°，'
+                                 f'{angles}，请核对圈数和目标')
     return targets
 
 

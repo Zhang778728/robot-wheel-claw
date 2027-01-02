@@ -9,31 +9,51 @@ from cart_push import CartApp
 from initialize_robot import DEFAULT_PORT
 
 
-CYCLES = 2      # 总圈数
+CYCLES = 5      # 总圈数
 BACK_MM = 10.0  # 圈间后撤距离（mm）
 
+# ID9 腕关节。只改 HOME 即可同时调整初始化、抓紧前保持和松爪回正的位置。
+HOME_ID9_DEG = 180.00  # 回正角度（°），按标定圈填写
+TURN_ID9_DEG = -180.00  # 每次抓紧后相对 HOME 的编码器转角（°）
+TURN_END_ID9_DEG = HOME_ID9_DEG + TURN_ID9_DEG  # 拧转终点，默认 0°，自动计算
 
-def screw_steps(model, current, rolling, direction):
+# ID10、ID11 两半爪的标定圈角度（°），不用手动加减整圈。
+OPEN_ID10_DEG = 150.76
+OPEN_ID11_DEG = 327.51
+GRIP_ID10_DEG = 139.21
+GRIP_ID11_DEG = 330.05
+
+
+def screw_steps(model, current, rolling):
     x, back = wheel_targets(model, current, rolling)
-    home = x[9]  # 四轮对正后的 ID9 绝对角度，保留圈数
-    turned = home + direction*360.00  # 顺时针方向在窗口选择
+
+    def wrist(start, end):
+        # 两个端点一起平移到初始化选定的圈，保留指定转角和方向。
+        shift = (current[9] - round(HOME_ID9_DEG / cart.TICK_DEG)) * cart.TICK_DEG
+        return (9, start + shift, end + shift)
+
+    # 两个半爪可在不同圈，各次抓放沿用同一组偏移。
+    offsets = cart.l2_claw_turn_offsets(current)
+    open10 = OPEN_ID10_DEG + offsets[10]*cart.TICK_DEG
+    open11 = OPEN_ID11_DEG + offsets[11]*cart.TICK_DEG
+    grip10 = GRIP_ID10_DEG + offsets[10]*cart.TICK_DEG
+    grip11 = GRIP_ID11_DEG + offsets[11]*cart.TICK_DEG
 
     # (舵机ID,起点,终点)，单位为编码器绝对角度（°）。None 接上一段目标。
     # 外层逐项确认，内层 [] 同步执行。各腿按 J1/J2/J3/J4/左半爪/右半爪 排列。
     # L1 右前 0/1/2/3/4/5        L2 左前 6/7/8/9/10/11
     # L3 右后 18/19/20/21/23/22  L4 左后 12/13/14/15/16/17
     encoder_steps = [
-        [(3,None,x[3]),(9,None,x[9]),(21,None,x[21]),(15,None,x[15])], # 四轮沿X轴对正
-        (7,None,125.00), # L2先抬起离地
+        [(3,None,x[3]),(21,None,x[21]),(15,None,x[15])], # 仅 L1、L3、L4 沿 X 轴对正
         [(6,None,220.00),(7,None,92.01),(8,None,94.99)], # 拧螺丝动作准备
-        [(10,120.76,150.76),(11,None,327.51)], # L2轮爪张开到约60°
+        [(10,None,open10),(11,None,open11)], # L2预先张爪
     ]
     for n in range(1, CYCLES+1):
         encoder_steps += [
-            [(10,150.76,142.21),(11,327.51,323.05)], # L2闭合抓螺丝
-            (9,home,turned), # 顺时针旋转一圈
-            [(10,142.21,150.76),(11,323.05,327.51)], # 松爪
-            (9,turned,home), # 腕关节反转回正
+            [(10,open10,grip10),(11,open11,grip11)], # L2闭合抓螺丝
+            wrist(HOME_ID9_DEG, TURN_END_ID9_DEG), # 抓紧后拧转
+            [(10,grip10,open10),(11,grip11,open11)], # 松爪
+            wrist(TURN_END_ID9_DEG, HOME_ID9_DEG), # 确认松爪后回正
         ]
         if n < CYCLES:
             b = back(n) # 第n次后撤的绝对角度
@@ -49,11 +69,13 @@ def screw_steps(model, current, rolling, direction):
 
 
 def wheel_targets(model, current, rolling):
-    """由平移后的姿态计算各转向轴和支撑轮的多圈绝对目标。"""
+    """仅计算 L1、L3、L4 三个支撑轮的转向和后撤目标。"""
     tick = cart.TICK_DEG
     poses = model.angles(current)
     x, signs = {}, {}
     for k, (leg, ids) in enumerate(cart.init.LEGS.items()):
+        if leg == 'L2':
+            continue
         angle, sense = cart.rear_alignment(model, k, poses[k])
         x[ids[3]] = round(float(model.zero[k,3]+model.encoder_sign[k,3]*angle/tick))*tick
         signs[leg] = int(rolling.left_sign[k])*sense
@@ -83,18 +105,36 @@ class ScrewController(cart.CartController):
 
     def __init__(self, config, port, baud):
         cart.validate_ranges(config, cart.BODY_RANGES)
-        if config.get('direction') not in (-1, 1):
-            raise ValueError('请先核实并选择从机器人看向墙面的顺时针方向')
         if type(CYCLES) is not int or CYCLES < 1 or not math.isfinite(BACK_MM) or BACK_MM <= 0:
             raise ValueError('圈数须为正整数，后撤距离须为正数')
+        angles = (HOME_ID9_DEG, OPEN_ID10_DEG, OPEN_ID11_DEG, GRIP_ID10_DEG, GRIP_ID11_DEG)
+        if not all(math.isfinite(a) and 0 <= a < 360 for a in angles):
+            raise ValueError('HOME、OPEN、GRIP 请填写 0° 到小于 360° 的标定圈角度')
+        if not -360 <= TURN_ID9_DEG < 0 or not round(TURN_ID9_DEG/cart.TICK_DEG):
+            raise ValueError('ID9 拧转角须为负数，至少一个刻度，最多一圈')
+        if (round(GRIP_ID10_DEG/cart.TICK_DEG) + round(GRIP_ID11_DEG/cart.TICK_DEG)
+                >= round(OPEN_ID10_DEG/cart.TICK_DEG) + round(OPEN_ID11_DEG/cart.TICK_DEG)):
+            raise ValueError('GRIP 的合计开度须小于 OPEN，请核对两个半爪的目标角度')
         super().__init__(config, port, baud)
+        self.io.initial_j4_ticks[9] = round(HOME_ID9_DEG/cart.TICK_DEG)
+        self.wrist_home_tick = None
 
     def make_plan(self, initial):
-        c = dict(self.config, _base_profiles=self.io.base_profiles,
+        self.wrist_home_tick = initial[9]
+        if (initial[9] - self.io.initial_j4_ticks[9]) % 4096:
+            raise ValueError('ID9 初始化位置与 HOME 设置不一致，请核对角度')
+        # 墙面任务的手写角度按实测值执行，名义地面间隙仅写入计划日志。
+        c = dict(self.config, encoder_ground_log_only=True, _base_profiles=self.io.base_profiles,
                  _rotate_profiles=self.io.rotate_profiles)
         stages = cart.build_plan(c, initial, self.io.initial_rows, self.model,
                                  after_shift_steps=lambda current, rolling: screw_steps(
-                                     self.model, current, rolling, c['direction']))
+                                     self.model, current, rolling))
+        # 抓紧前不允许任何阶段改变 ID9，包括下蹲、平移和支撑轮对正。
+        for stage in stages:
+            if 9 in stage.active or stage.goal[9] != initial[9]:
+                raise ValueError(f'{stage.name} 在抓紧前改变了 ID9 初始化位置')
+            if 'L2' in stage.geometry_config.get('_encoder_closing_legs', ()):
+                break
         if c.get('prepare'):
             if [s.kind for s in stages[:2]] != ['body', 'body'] or (len(stages) > 2 and not stages[1].gate):
                 raise ValueError('准备阶段或手写动作确认点不符合预期，拒绝自动执行')
@@ -103,19 +143,37 @@ class ScrewController(cart.CartController):
         else:
             self.ready_text = '预检通过。确认四足着地、机身有防倾支撑、墙面间隙充足后继续下蹲。'
         if len(stages) > 2:
-            stages[1].gate = '右后平移到位，24台保持。确认防倾承托可靠、四轮可转向、L2可离地后再继续。' + stages[1].gate
+            stages[1].gate = '右后平移到位，24台保持。确认防倾承托可靠、三个支撑轮可转向、L2可离地后再继续。' + stages[1].gate
+        cycle = 0
         for prev, stage in zip(stages, stages[1:]):
-            if set(stage.active) == {9}:
-                action = ('确认抓紧、顺时针方向和腕部线束整圈余量' if abs(stage.goal[9]-stages[1].goal[9]) > 2048
-                          else '确认轮爪已完全脱离螺丝，线束可反转回正')
-                prev.gate = action + '。' + prev.gate
-            elif set(stage.active) == {4, 5, 23, 22, 16, 17}:
-                prev.gate = f'确认L2已脱离、三轮着地且后方可撤 {BACK_MM:g} mm。' + prev.gate
-            elif set(stage.active) == {10, 11} and stage.goal[10] < prev.goal[10]:
-                prev.gate = '确认螺丝仍在爪内且对中后再抓紧。' + prev.gate
+            axes = set(stage.active)
+            if axes == {10, 11} and 'L2' in stage.geometry_config['_encoder_closing_legs']:
+                cycle += 1
+                action, prompt = '抓紧', '确认螺丝在爪内且已对中'
+            elif axes == {9} and stage.goal[9] < prev.goal[9]:
+                action, prompt = '拧转', '确认已抓紧、方向正确且线束有余量'
+            elif axes == {10, 11} and cycle:
+                action, prompt = '松爪', '拧转到位，ID9 保持。确认可以松爪'
+            elif axes == {9}:
+                action, prompt = '空爪回正', '确认轮爪已完全脱离螺丝，线束可反转'
+            elif axes == {4, 5, 23, 22, 16, 17}:
+                action, prompt = '后撤', f'确认 L2 已脱离、三轮着地且后方可撤 {BACK_MM:g} mm'
+            else:
+                continue
+            stage.name = f'第 {cycle}/{CYCLES} 圈 · {action} · {stage.name}'
+            prev.gate = f'{prompt}。点击继续执行「{stage.name}」。'
         if stages[-1].kind == 'encoder_move':
             self.done_text = f'{stages[-1].name} 已到位，保持力矩。请人工核对螺丝状态，卸力前先承托机身。'
         return stages
+
+    def continue_blocked(self, stage, rows):
+        # 等待人工确认时负载可能变化，转腕前再次核对两半爪是否仍在目标位置。
+        if set(stage.active) == {10, 11}:
+            for i in (10, 11):
+                if (abs(rows[i]['position']-stage.goal[i]) > cart.CART_POSITION_TOLERANCE_TICKS
+                        or abs(rows[i]['velocity']) > 1):
+                    return dict(text=f'ID{i} 尚未在目标位置停稳，保持当前目标。确认轮爪状态后再继续。')
+        return super().continue_blocked(stage, rows)
 
 
 class ScrewApp(CartApp):
@@ -138,29 +196,40 @@ class ScrewApp(CartApp):
         c = self.config
         ttk.Label(frame, font=('', 13), text=(
             f'公共初始化 → 动作 {c["motion_speed_scale"]:g} 倍 · 下蹲 {c["body_lower_mm"]:g} mm → 后移 {c["body_back_mm"]:g} mm、'
-            f'右移 {c["body_right_mm"]:g} mm → 四轮对正 X → 拧 {CYCLES} 圈，圈间后撤 {BACK_MM:g} mm → 松爪回正'
+            f'右移 {c["body_right_mm"]:g} mm → 三个支撑轮对正 X → 拧 {CYCLES} 圈，圈间后撤 {BACK_MM:g} mm → 松爪回正'
         )).pack(anchor='w', pady=(0, 8))
-        ttk.Label(frame, text='逐段确认。程序不测实际重心、墙面间隙和接触力。初始化前须可靠承托，结束、Esc、关窗或严重故障会尝试卸力。').pack(anchor='w', pady=(0, 8))
-        self.direction = tk.IntVar(value=0)
-        row = ttk.Frame(frame)
-        row.pack(anchor='w')
-        ttk.Label(row, text='已核实顺时针方向（机器人看向墙面）').pack(side='left')
-        for sign, label in ((1, 'ID9 增加 360°'), (-1, 'ID9 减少 360°')):
-            button = ttk.Radiobutton(row, text=label, variable=self.direction, value=sign)
-            button.pack(side='left')
-            self.entries.append(button)
+        ttk.Label(frame, text='手写动作的名义地面间隙仅记录。逐段确认支撑及地面、墙面净空。初始化前须可靠承托，结束、Esc、关窗或严重故障会尝试卸力。').pack(anchor='w', pady=(0, 8))
+        ttk.Label(frame, text=(
+            f'标定圈角度  ID9 回正 {HOME_ID9_DEG:.2f}°，每次拧转 {TURN_ID9_DEG:+g}°'
+            f'    ID10 / ID11 张开 {OPEN_ID10_DEG:.2f}° / {OPEN_ID11_DEG:.2f}°'
+            f'，抓紧 {GRIP_ID10_DEG:.2f}° / {GRIP_ID11_DEG:.2f}°'
+        )).pack(anchor='w')
+        self.wrist_status = tk.StringVar(value='等待 ID9 回读。拧转、松爪、空爪回正均需逐段确认。')
+        ttk.Label(frame, textvariable=self.wrist_status, font=('', 11, 'bold')).pack(anchor='w', pady=(4, 8))
         self.build_cart_buttons(frame, allow_push=False)
         self.build_monitor(frame, frame, ScrewController.output_dir.name)
         self.status.set('尚未连接。点击初始化将驱动实机，J1～J3 用模式 3，J4 和轮爪用模式 4。')
         if prepare:
-            self.status.set('自动准备模式。选择方向并点击初始化后将连续下蹲、右后平移，到位保持。')
+            self.status.set('自动准备模式。点击初始化后将连续下蹲、右后平移，到位保持。')
 
     def make_controller(self):
+        self.wrist_status.set('等待本次 ID9 初始化和回读')
         self.start_after_plan = self.prepare
-        controller = ScrewController(dict(self.config, prepare=self.start_after_plan, direction=self.direction.get()), self.port, self.baud)
+        controller = ScrewController(dict(self.config, prepare=self.start_after_plan), self.port, self.baud)
 
         self.prepare = False
         return controller
+
+    def update_joints(self, joints, timestamp):
+        super().update_joints(joints, timestamp)
+        if not joints or self.controller.wrist_home_tick is None:
+            return
+        wrist = next(j for j in joints if j['id'] == 9)
+        angle = wrist['actual_tick'] * cart.TICK_DEG
+        delta = (wrist['actual_tick'] - self.controller.wrist_home_tick) * cart.TICK_DEG
+        self.wrist_status.set(
+            f'ID9 最近回读 {angle:.2f}°    相对回正位 {delta:+.2f}°    拧转终点 {TURN_ID9_DEG:+g}°    '
+            f'距拧转终点 {abs(TURN_ID9_DEG-delta):.2f}°（编码器角度）')
 
     def state_controls(self, event):
         super().state_controls(event)
@@ -174,7 +243,7 @@ def main():
     parser.add_argument('--port', default=DEFAULT_PORT)
     parser.add_argument('--baud', type=int, default=1000000)
     parser.add_argument('--prepare', action='store_true',
-                        help='选择方向并点击初始化后连续下蹲、右后平移并保持，须提前确认支撑和净空')
+                        help='点击初始化后连续下蹲、右后平移并保持，须提前确认支撑和净空')
     args = parser.parse_args()
     root = tk.Tk()
     ScrewApp(root, args.port, args.baud, prepare=args.prepare)

@@ -567,6 +567,7 @@ class Hardware:
         self.ids = tuple(i for leg in cfg.legs for i in (*init.LEGS[leg], *init.WHEEL_PAIRS[leg]))
         self.moving_ids = tuple(i for i in MOVING_IDS if i in self.ids)
         self.operating_modes = init.resolve_operating_modes(self.operating_modes)
+        self.initial_j4_ticks = {}  # 任务指定的转腕初始角，沿用公共选圈、限位和回读校验
         self.bus = None
         self.mutated = False
         self.watchdog_set = False
@@ -587,6 +588,10 @@ class Hardware:
         progress('连接串口，读取所选舵机初始状态')
         self.bus = init.Bus(self.port, self.baud)
         targets, refs = init.initialization_targets()
+        for i, ticks in self.initial_j4_ticks.items():
+            if i not in J4_IDS or i not in self.ids or type(ticks) is not int:
+                raise ValueError(f'无效的 J4 初始化目标 ID{i}：{ticks!r}')
+            targets[i] = ticks
         targets = {i: targets[i] for i in self.ids}
         refs = {i: ref for i, ref in refs.items() if i in self.ids}
         if set(targets) != set(self.ids):
