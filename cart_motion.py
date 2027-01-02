@@ -335,13 +335,23 @@ def push_defaults(staged=False):
                 l1_capture_j3_deg=24.,pre_l1_speed_scale=1.)
 
 
+BODY_RANGES = dict(body_lower_mm=(1,60), body_back_mm=(0,80), body_right_mm=(0,80),
+                   body_speed_mm_s=(.5,20), motion_speed_scale=(.1,4))
+
+
+def validate_ranges(c, ranges):
+    for key, (lo, hi) in ranges.items():
+        value = c.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not lo <= value <= hi:
+            raise ValueError(f'{key}须在{lo}～{hi}范围内')
+
+
 def validate_config(c):
     """连接设备前检查输入；范围不是实机安全证明，完整路径还须用回读限位预检。"""
-    ranges = dict(near_handle_x_mm=(1,1500),center_y_mm=(-1000,1000),
+    ranges = dict(BODY_RANGES, near_handle_x_mm=(1,1500),center_y_mm=(-1000,1000),
                   handle_axis_height_mm=(1,1500),width_mm=(1,1000),handle_usable_length_mm=(1,1000),
                   handle_diameter_mm=(1,100),rod_body_origin_height_after_prepare_mm=(1,1500),
-                  rod_z_compensation_mm=(0,70),body_lower_mm=(1,60),body_back_mm=(0,80),
-                  body_right_mm=(0,80),body_speed_mm_s=(.5,20),motion_speed_scale=(.1,4),
+                  rod_z_compensation_mm=(0,70),
                   rod_balance_extra_back_mm=(0,20),rod_balance_extra_right_mm=(0,30),
                   rod_balance_speed_mm_s=(.5,12),rod_capture_speed_scale=(.1,2),
                   rod_l2_j1_finish_fraction=(.6,1),tcp_speed_mm_s=(1,20),
@@ -366,10 +376,7 @@ def validate_config(c):
             ranges.update(support_pitch_deg=(0,1), l1_lift_gather_height_mm=(11,40))
         if c.get('pre_l1_speed_scale') != 1 or c.get('initialization_speed_scale') != 1:
             raise ValueError('分段试验禁用初始化和前段额外加速')
-    for key,(lo,hi) in ranges.items():
-        value=c.get(key)
-        if isinstance(value,bool) or not isinstance(value,(int,float)) or not math.isfinite(value) or not lo <= value <= hi:
-            raise ValueError(f'{key}须在{lo}～{hi}范围内')
+    validate_ranges(c, ranges)
     if 0 < c.get('push_distance_mm',0) < 1:
         raise ValueError(f'每次推车距离须为0（关闭）或1～{PUSH_STEP_MM} mm')
     if c.get('push_distance_mm') and not c.get('l1_grasp_enabled'):
@@ -1295,24 +1302,28 @@ def check_cart_limits(name, check, rows, upright):
                              f'允许 {lo}～{hi} tick（{lo*TICK_DEG:.2f}°～{hi*TICK_DEG:.2f}°）')
 
 
-def build_plan(c, initial, rows, model, *, speed_scale=None, upright_targets=None):
-    """用实机回读限位预检全部阶段；不读取MATLAB仿真限位，不访问串口。"""
+def build_plan(c, initial, rows, model, *, speed_scale=None, upright_targets=None,
+               after_shift_steps=None):
+    """用实机回读限位预检。传入 after_shift_steps 列表时，右后平移后只接该表，空表即保持。"""
     # 这里只生成计划，不发运动指令。initial是此次初始化完成后的tick，
     # rows包含此次设备限位；返回Stage列表，执行由Controller.run负责。
-    validate_config(c)
+    shift_only = after_shift_steps is not None
+    if shift_only:
+        validate_ranges(c, BODY_RANGES)
+    else:
+        validate_config(c)
     staged = c.get('staged_support', False)
     upright = c.get('upright_grasp', False)
     drop = c.get('l2_preclose_j3_deg', 0.) if upright and upright_targets is None and not c['l1_grasp_enabled'] else 0.
-    final_front=recorded_front_targets(c,initial,rows)
     if speed_scale is None:
         speed_scale = c['motion_speed_scale']
     if not math.isfinite(speed_scale) or speed_scale <= 0:
-        raise ValueError('推车速度倍率必须为有限正数')
+        raise ValueError('运动速度倍率必须为有限正数')
     rolling = settings()
     radius = rolling.radius
     q = model.angles(initial)
     if np.max(abs(q[:, :3])) > 1e-8:
-        raise ValueError('推车必须从初始化机械零位开始')
+        raise ValueError('四足下蹲必须从初始化机械零位开始')
     feet = np.array([model.fk(k, q[k]) for k in range(4)])
     if np.max(abs(feet[:, 2]-radius-c['ground_z_mm'])) > 1:
         raise ValueError('名义地面须与共享模型零位TCP减轮半径一致')
@@ -1323,9 +1334,11 @@ def build_plan(c, initial, rows, model, *, speed_scale=None, upright_targets=Non
             lower[k, j], upper[k, j] = np.sort(model.encoder_sign[k, j]*(np.array([lo, hi])-model.zero[k, j])*TICK_DEG)
     stages, current = [], dict(initial)
     aimed_legs = set()
-    direction_tolerance = c['rod_top_direction_tolerance_deg']
-    measured_targets = (measured_opening_targets(c,initial,rows)
-                        if c.get('rod_opening_mode') == 'measured_ticks' else None)
+    if not shift_only:
+        final_front = recorded_front_targets(c,initial,rows)
+        direction_tolerance = c['rod_top_direction_tolerance_deg']
+        measured_targets = (measured_opening_targets(c,initial,rows)
+                            if c.get('rod_opening_mode') == 'measured_ticks' else None)
 
     def append(name, kind, leg, samples, minimum=1., gate='', tcp=None, origin=None):
         nonlocal current
@@ -1339,7 +1352,7 @@ def build_plan(c, initial, rows, model, *, speed_scale=None, upright_targets=Non
                 wheel_targets, previous = claw_direction_targets(model,k,model.angles(sample)[k],sample,initial,previous,c)
                 sample.update(wheel_targets)
         # L2已经实机验证，前段自动衔接；保留内部路径和到位检查，不再逐段弹确认。
-        if (c.get('auto_l2_sequence',False) and not c.get('_l1_grasp_stage',False)
+        if (not shift_only and c.get('auto_l2_sequence',False) and not c.get('_l1_grasp_stage',False)
                 and not (staged and kind == 'rod_close') and not (upright and kind in ('rod_rotate','rod_capture','rod_close'))):
             gate = ''
         stage = interpolate_cart_stage(name, kind, leg, current, samples, rows, c, speed_scale,
@@ -1367,8 +1380,14 @@ def build_plan(c, initial, rows, model, *, speed_scale=None, upright_targets=Non
             if kind == 'encoder_move':
                 actual = model.angles(check)
                 for k in moving_legs:
-                    if model.fk(k, actual[k])[2]-radius < c['ground_z_mm']-1.:
-                        raise ValueError(f'{name} L{k+1} 轮心包络低于名义地面')
+                    ground_gap = model.fk(k, actual[k])[2]-radius-c['ground_z_mm']
+                    if ground_gap < -1.:
+                        raise ValueError(f'{name} 进度{at/duration:.1%}，L{k+1} 轮爪最低点低于名义地面'
+                                         f'{-ground_gap:.2f} mm，请调整过渡动作')
+                    if shift_only:
+                        cfg = stage.geometry_config
+                        cfg['_min_ground_gap_mm'] = min(cfg.get('_min_ground_gap_mm', math.inf), float(ground_gap))
+                        cfg['_end_ground_gap_mm'] = float(ground_gap)
                     for j in range(4):
                         if j == k or (j in moving_legs and j < k):
                             continue
@@ -1477,6 +1496,27 @@ def build_plan(c, initial, rows, model, *, speed_scale=None, upright_targets=Non
         stages.append(stage)
         current = goal
 
+    def append_encoder_steps(steps):
+        for step in steps:
+            targets = encoder_step_targets(step, current, initial)
+            moves = '、'.join(f'ID{i} {current[i]*TICK_DEG:.2f}°→{target*TICK_DEG:.2f}°'
+                             for i, target in targets.items())
+            name = f'第{len(stages)+1}段 编码器{"同步" if len(targets)>1 else ""} {moves}'
+            if shift_only:
+                stages[-1].gate = f'下一步为{name}。核对支撑、转动方向及与墙面和螺丝的间隙后再确认。'
+            elif set(targets) == {4, 5} and targets[4]+targets[5] < current[4]+current[5]:
+                stages[-1].gate = f'下一步为{name}。确认杆已进入L1轮爪、L2仍抓稳且支撑可靠，再合爪。'
+            else:
+                stages[-1].gate = f'下一步为{name}。核对抓持、支撑、转动方向和净空后再确认。'
+            # 共用同一进度和同一段时长，最慢轴决定整组用时。仅 append 一次。
+            samples = []
+            for u in smooth_fraction(np.linspace(0., 1., 81)):
+                value = dict(current)
+                for i, target in targets.items():
+                    value[i] = current[i] + (target-current[i])*u
+                samples.append(value)
+            append(name, 'encoder_move', -1, samples)
+
     def cartesian_points(start, end):
         count = max(81, math.ceil(np.linalg.norm(end-start))+1)
         u = np.linspace(0, 1, count)
@@ -1512,7 +1552,7 @@ def build_plan(c, initial, rows, model, *, speed_scale=None, upright_targets=Non
                     goal[i] = model.zero[k, j]+model.encoder_sign[k, j]*paths[k][n, j]/TICK_DEG
             samples.append(goal)
         feet = original_feet-target
-        # append会除以speed_scale；抵消该项，使机身速度参数不被倍率放大。
+        # 保留机身线速度上限，即使关节倍率提高也不跳过这一时长约束。
         minimum = 2.2*np.linalg.norm(target-displacement)/(c['body_speed_mm_s'] if speed is None else speed)*speed_scale
         append(name,'body',-1,samples,minimum,gate,feet.copy())
         for at in np.linspace(0., stages[-1].duration, 2*len(offsets)-1):
@@ -1528,7 +1568,16 @@ def build_plan(c, initial, rows, model, *, speed_scale=None, upright_targets=Non
               '下蹲完成并保持。确认四足着地、机身平稳，再进行右后平移。')
     move_body('四足着地机身向右后平移',
               np.array([-c['body_back_mm'], -c['body_right_mm'], -c['body_lower_mm']]),
-              '右后平移完成并保持。确认机身稳定，再准备左腿顶部接入。')
+              '' if shift_only else '右后平移完成并保持。确认机身稳定，再准备左腿顶部接入。')
+    if shift_only:
+        # 手写动作以平移末端的24轴目标起步，地面高度换算到下蹲后的机身系。
+        c = dict(c, ground_z_mm=c['ground_z_mm']-displacement[2])
+        # 允许任务按平移后的实际规划终点生成绝对角度表，仍逐组预检。
+        if callable(after_shift_steps):
+            after_shift_steps = after_shift_steps(dict(current), rolling)
+        append_encoder_steps(after_shift_steps)
+        return stages
+
     balanced = np.array([-c['body_back_mm']-c['rod_balance_extra_back_mm'],
                          -c['body_right_mm']-c['rod_balance_extra_right_mm'], -c['body_lower_mm']])
     if np.linalg.norm(balanced-displacement) > 1e-6:
@@ -1942,22 +1991,7 @@ def build_plan(c, initial, rows, model, *, speed_scale=None, upright_targets=Non
         # 带行首注释的示例不执行，分段模式不执行这张表。
         if staged:
             return stages
-        for step in encoder_steps:
-            targets = encoder_step_targets(step, current, initial)
-            moves = '、'.join(f'ID{i} {current[i]*TICK_DEG:.2f}°→{target*TICK_DEG:.2f}°'
-                             for i, target in targets.items())
-            name = f'第{len(stages)+1}段 编码器{"同步" if len(targets)>1 else ""} {moves}'
-            stages[-1].gate = f'下一步为{name}。核对抓持、支撑、转动方向和净空后再确认。'
-            if set(targets) == {4, 5} and targets[4]+targets[5] < current[4]+current[5]:
-                stages[-1].gate = f'下一步为{name}。确认杆已进入L1轮爪、L2仍抓稳且支撑可靠，再合爪。'
-            # 共用同一进度和同一段时长，最慢轴决定整组用时。仅 append 一次。
-            samples = []
-            for u in smooth_fraction(np.linspace(0., 1., 81)):
-                value = dict(current)
-                for i, target in targets.items():
-                    value[i] = current[i] + (target-current[i])*u
-                samples.append(value)
-            append(name, 'encoder_move', -1, samples)
+        append_encoder_steps(encoder_steps)
         return stages
 
     # 独立双爪试验复用L2接杆时的配合角及实际开度/方向。
@@ -2587,7 +2621,7 @@ class CartController:
             # Endpoint checks still require the original closed-phase accuracy before holding.
             margin = self.phase_tolerance_ticks if rotating else 16
             if not -margin <= actual <= getattr(self, 'opening_limits_by_leg', {}).get(leg, getattr(self, 'max_opening_deg', 60.))/TICK_DEG+margin or abs(actual-expected) > tolerance:
-                raise RuntimeError(f'{leg}推车开合相位异常：实测{actual*TICK_DEG:.2f}°，目标{expected*TICK_DEG:.2f}°；'
+                raise RuntimeError(f'{leg}{self.task_name}开合相位异常：实测{actual*TICK_DEG:.2f}°，目标{expected*TICK_DEG:.2f}°；'
                                    f'误差{abs(actual-expected)} tick，当前容差{tolerance} tick，边界余量{margin} tick')
 
     def run(self):
@@ -2610,7 +2644,8 @@ class CartController:
             self.emit('state', state='initializing', text=f'{self.task_name}模式：J1～J3设Position=3，J4/轮爪设Extended Position=4；回读确认后初始化')
             initial = targets = self.io.initialize(self)
             mode_rows = self.io.read()
-            self.emit('configuration', **{('cart' if self.task_name == '推车' else 'gait'): self.config}, initial_targets=initial,
+            config_key = getattr(self, 'config_key', 'cart' if self.task_name == '推车' else 'gait')
+            self.emit('configuration', **{config_key: self.config}, initial_targets=initial,
                       kinematics_model_id=self.model.model_id,
                       encoder_joint_sign=self.model.encoder_sign.tolist(),
                       tool_rotation_matrix=self.model.tool_rotation.tolist(),
@@ -2753,7 +2788,7 @@ class CartController:
                     paused=True
                     scale,settled=0.,0
                     self.emit('state',state='paused',stage_kind=stage.kind,text='后轮方向偏差超过3°，已暂停推车。承托机身并检查轮向。')
-                if command == 'pause' and stage is not None and not waiting and self.task_name=='推车':
+                if command == 'pause' and stage is not None and not waiting:
                     paused = True
                     scale, settled = 0., 0
                     self.emit('state', state='paused', stage_kind=stage.kind, text='已暂停发新目标，仍保持力矩并监测。先承托机身，确认稳定后才可恢复本段。')
